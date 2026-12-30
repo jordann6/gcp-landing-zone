@@ -3,8 +3,10 @@
 Two routes on one private Cloud Run service:
 
   POST /scc  a Security Command Center finding. If it names the management VM,
-             quarantine it: secure tag (a deny-all NGFW rule targets the tag),
-             label, disk snapshot, stop, detach the service account.
+             contain it (secure tag that a deny-all NGFW rule targets, disable
+             its service account, suspend it), keep evidence (label, disk
+             snapshots), then read the state back and report CONTAINED, PARTIAL
+             or FAILED. Anything unfinished returns 5xx and is retried.
   POST /secret-age  Cloud Scheduler, daily: log an ERROR (stale_secret) for each
              secret whose newest enabled version is older than the limit. A
              log-based metric and alert policy (observability/) turn that into
@@ -35,18 +37,25 @@ checked against the configured target before anything is touched.
 """
 
 import base64
+import contextlib
 import datetime
 import hashlib
 import json
 import logging
 import os
 import re
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import google.auth
 from google.auth.transport.requests import AuthorizedSession
 
 log = logging.getLogger("incident")
+
+# What a Google API call raises: call()'s own error, or a network failure.
+RETRYABLE = (RuntimeError, OSError)
+# A second and third name, for a snapshot that ended as FAILED.
+SNAPSHOT_TRIES = ("", "-2", "-3")
 
 SCOPES = ["https://www.googleapis.com/auth/cloud-platform"]
 
@@ -77,6 +86,9 @@ def config():
         "app_project_number": os.environ.get("APP_PROJECT_NUMBER", ""),
         "eligible_label": os.environ.get("QUARANTINE_LABEL", "role=mgmt"),
         "tag_value": os.environ.get("QUARANTINE_TAG_VALUE", ""),
+        # The one service account quarantine may disable. A VM running as any
+        # other identity is not fully contained, and the result says so.
+        "quarantine_sa": os.environ.get("QUARANTINE_SERVICE_ACCOUNT", ""),
         "gke_cluster": os.environ.get("GKE_CLUSTER", ""),
         "gke_location": os.environ.get("GKE_LOCATION", ""),
         "gke_pool": os.environ.get("GKE_NODE_POOL", ""),
@@ -107,7 +119,8 @@ def session():
 
 
 def call(method, url, **kw):
-    r = session().request(method, url, timeout=60, **kw)
+    kw.setdefault("timeout", 60)
+    r = session().request(method, url, **kw)
     if r.status_code >= 400:
         raise RuntimeError(f"{method} {url} -> {r.status_code} {r.text[:300]}")
     return r.json() if r.text else {}
@@ -130,17 +143,6 @@ def step(cfg, what, fn):
     return fn()
 
 
-def wait_zone_op(project, zone, op):
-    name = op.get("name")
-    if not name or op.get("status") == "DONE":
-        return op
-    url = f"https://compute.googleapis.com/compute/v1/projects/{project}/zones/{zone}/operations/{name}/wait"
-    done = call("POST", url)
-    if done.get("error"):
-        raise RuntimeError(f"operation {name} failed: {done['error']}")
-    return done
-
-
 # ---- quarantine ---------------------------------------------------------------
 
 
@@ -156,13 +158,250 @@ def eligible(cfg, inst):
     return (inst.get("labels") or {}).get(key) == val
 
 
+HALTED = ("SUSPENDED", "TERMINATED")
+# Cloud Run ends the request at 300 seconds. Work stops at the first limit and
+# the final check at the second, so the outcome is always reported.
+ACT_SECONDS = 200
+REPORT_SECONDS = 280
+CALL_SECONDS = 10
+POLL_SECONDS = 3
+
+
+class Incomplete(RuntimeError):
+    """Containment or evidence is unfinished. Fails the push so it is retried."""
+
+
+class Quarantine:
+    """One run against one VM. Every step is safe to repeat, so a retry picks up
+    whatever the last run did not finish."""
+
+    def __init__(self, cfg, target, inst, finding):
+        self.cfg, self.t, self.inst = cfg, target, inst
+        project, zone, name = cfg["app_project"], target["zone"], target["name"]
+        self.compute = f"https://compute.googleapis.com/compute/v1/projects/{project}"
+        self.vm = f"{self.compute}/zones/{zone}/instances/{name}"
+        self.tags = f"https://{zone}-cloudresourcemanager.googleapis.com/v3/tagBindings"
+        self.parent = f"//compute.googleapis.com/projects/{cfg['app_project_number']}/zones/{zone}/instances/{inst['id']}"
+        attached = next((a["email"] for a in inst.get("serviceAccounts") or []), "")
+        # With nothing attached, tokens from before a detach can still be live,
+        # so the account this VM is built with is disabled all the same.
+        self.sa = attached or cfg.get("quarantine_sa", "")
+        self.sa_url = f"https://iam.googleapis.com/v1/projects/{project}/serviceAccounts/{self.sa}"
+        # The name ties a snapshot to one disk and one occurrence of the finding.
+        # A redelivery finds its own snapshot; a later occurrence takes a new one.
+        event = f"{finding.get('name', name)}|{finding.get('eventTime', '')}"
+        self.snaps = {}
+        for source in (d["source"] for d in inst.get("disks", []) if d.get("source")):
+            disk = source.rsplit("/", 1)[-1]
+            suffix = hashlib.sha256(f"{event}|{source}".encode("utf-8", "replace")).hexdigest()[:8]
+            self.snaps[disk] = f"quarantine-{disk[:36]}-{suffix}"
+        self.start = time.monotonic()
+        self.steps, self.errors = [], {}
+
+    # -- helpers
+
+    def left(self, limit):
+        return self.start + limit - time.monotonic()
+
+    def call(self, method, url, **kw):
+        """A short timeout: one slow API must not hold up the halt or the report."""
+        return call(method, url, timeout=max(1, min(CALL_SECONDS, self.left(REPORT_SECONDS))), **kw)
+
+    def attempt(self, name, what, fn):
+        """Run one step. A failure is recorded and the next step still runs."""
+        self.steps.append(name)
+        try:
+            step(self.cfg, what, fn)
+            return True
+        except Exception as e:  # noqa: BLE001 (one failed step must not stop the rest)
+            self.errors[name] = str(e)[:300]
+            log.error(json.dumps({"event": "quarantine_step_failed", "severity": "ERROR", "step": name, "instance": self.t["name"], "error": str(e)[:300]}))
+            return False
+
+    def until(self, check, seconds):
+        """Poll until check() is true. False when time runs out. A failed poll is
+        polled again, and raised only if the last one failed too."""
+        end = time.monotonic() + min(seconds, self.left(ACT_SECONDS))
+        while True:
+            error = None
+            try:
+                if check():
+                    return True
+            except RETRYABLE as e:
+                error = e
+            if time.monotonic() >= end:
+                if error:
+                    raise error
+                return False
+            time.sleep(POLL_SECONDS)
+
+    def finish(self, op, seconds):
+        """Wait for a Compute operation. Not finishing is an error, not a success."""
+        state = {"op": op}
+
+        def done():
+            if state["op"].get("status") != "DONE":
+                state["op"] = self.call("GET", f"{self.compute}/zones/{self.t['zone']}/operations/{op['name']}")
+            return state["op"].get("status") == "DONE"
+
+        if not self.until(done, seconds):
+            raise RuntimeError(f"operation {op['name']} did not finish in time")
+        if state["op"].get("error"):
+            raise RuntimeError(f"operation {op['name']} failed: {state['op']['error']}")
+
+    def status(self):
+        return self.call("GET", self.vm).get("status")
+
+    # -- containment
+
+    def tagged(self):
+        found = self.call("GET", self.tags, params={"parent": self.parent, "pageSize": 300}).get("tagBindings", [])
+        return any(b.get("tagValue") == self.cfg["tag_value"] for b in found)
+
+    def bind_tag(self):
+        try:
+            self.call("POST", self.tags, json={"parent": self.parent, "tagValue": self.cfg["tag_value"]})
+        except RuntimeError as e:
+            if "-> 409 " not in str(e):  # already bound
+                raise
+
+    def disabled(self):
+        return self.call("GET", self.sa_url).get("disabled") is True
+
+    def label(self):
+        cur = self.call("GET", self.vm)
+        labels = dict(cur.get("labels") or {})
+        if labels.get("quarantine") == "true":
+            return
+        labels["quarantine"] = "true"
+        self.finish(self.call("POST", f"{self.vm}/setLabels", json={"labels": labels, "labelFingerprint": cur["labelFingerprint"]}), 10)
+
+    def halt(self):
+        """Suspend keeps memory. Stop is the fallback, and loses it.
+
+        Google gives the guest three minutes to answer a suspend before it gives
+        up, longer than one run can wait. So the quarantine label, written just
+        before the first suspend, carries the decision to the retry: a VM that is
+        labeled and still running did not suspend, and is stopped."""
+        name, now = self.t["name"], self.inst.get("status")
+        tried = (self.inst.get("labels") or {}).get("quarantine") == "true"
+        if now in HALTED:
+            return
+        if self.cfg["dry_run"]:
+            self.attempt("suspend", f"suspend {name} (keeps memory)", None)
+            return
+        if now not in ("SUSPENDING", "STOPPING") and not tried:
+            if self.attempt("suspend", f"suspend {name} (keeps memory)", lambda: self.finish(self.call("POST", f"{self.vm}/suspend"), 100)):
+                return
+        seen = {"status": None}
+
+        def settled():
+            seen["status"] = self.status()
+            return seen["status"] not in ("SUSPENDING", "STOPPING")
+
+        try:
+            if not self.until(settled, 30):
+                return  # still on its way down; the retry looks again
+        except RETRYABLE:
+            pass  # unknown state: asking for a stop is the safe choice
+        if seen["status"] not in HALTED:
+            self.attempt("stop", f"stop {name} (it did not suspend; memory is lost)", lambda: self.finish(self.call("POST", f"{self.vm}/stop"), 120))
+
+    # -- evidence
+
+    def snapshot_status(self, name):
+        try:
+            return self.call("GET", f"{self.compute}/global/snapshots/{name}").get("status")
+        except RuntimeError as e:
+            if "-> 404 " in str(e):
+                return None
+            raise
+
+    def captured(self, base):
+        """A failed snapshot keeps its name, so a retry uses the next one."""
+        return any(self.snapshot_status(f"{base}{n}") == "READY" for n in SNAPSHOT_TRIES)
+
+    def snapshot(self, disk, base):
+        for n in SNAPSHOT_TRIES:
+            name = f"{base}{n}"
+            now = self.snapshot_status(name)
+            if now == "FAILED":
+                continue
+            if now is None:
+                body = {"name": name, "labels": {"quarantine": "true", "source-instance": self.t["name"]}}
+                self.finish(self.call("POST", f"{self.compute}/zones/{self.t['zone']}/disks/{disk}/createSnapshot", json=body), 60)
+            if not self.until(lambda: self.snapshot_status(name) == "READY", 60):
+                raise RuntimeError(f"snapshot {name} is not ready yet")
+            return
+        raise RuntimeError(f"every snapshot of {disk} failed")
+
+    # -- the final check: what is true now, whatever the steps said
+
+    def confirm(self, check, reason):
+        try:
+            return {"ok": True} if check() else {"ok": False, "reason": reason}
+        except Exception as e:  # noqa: BLE001 (not being able to look is not a yes)
+            return {"ok": False, "reason": f"could not check: {str(e)[:200]}"}
+
+    def verify(self):
+        why, seen = self.errors, {}
+
+        def halted():
+            seen["status"] = self.status()
+            return seen["status"] in HALTED
+
+        checks = {"halted": self.confirm(halted, why.get("stop", why.get("suspend", "the VM is still running")))}
+        checks["halted"]["status"] = seen.get("status") or "unknown"
+        checks["network"] = self.confirm(self.tagged, why.get("tag", "the quarantine tag is not bound"))
+        if not self.sa:
+            checks["identity"] = {"ok": False, "reason": "no service account is attached or configured; earlier tokens may still work"}
+        elif self.sa != self.cfg.get("quarantine_sa"):
+            checks["identity"] = {"ok": False, "reason": f"{self.sa} is not the account quarantine may disable; its tokens still work"}
+        else:
+            checks["identity"] = self.confirm(self.disabled, why.get("disable-sa", "the service account is not disabled"))
+        good = [c["ok"] for c in checks.values()]
+        outcome = "CONTAINED" if all(good) else "PARTIAL" if any(good) else "FAILED"
+
+        missing = [s for s in self.snaps.values() if not self.confirm(lambda s=s: self.captured(s), "")["ok"]]
+        evidence = {
+            "disks": "complete" if not missing else "incomplete",
+            "memory": {"SUSPENDED": "kept", "TERMINATED": "lost"}.get(seen.get("status"), "unknown"),
+            "labeled": "label" not in why,
+        }
+        if missing:
+            evidence["missing_snapshots"] = missing
+        return outcome, checks, evidence
+
+    def run(self):
+        cfg, name = self.cfg, self.t["name"]
+        # Contain first. Each step closes something the others leave open:
+        #   tag      new connections. Ones already open survive a firewall change.
+        #   account  tokens already copied off the VM. Detaching it would not.
+        #   halt     open connections, and whatever is running.
+        # The first two are only requested here. Waiting for them to take effect
+        # would delay the halt.
+        self.attempt("tag", f"bind secure tag {cfg['tag_value']} to {name} (deny-all firewall rule targets it)", self.bind_tag)
+        if self.sa and self.sa == cfg.get("quarantine_sa"):
+            self.attempt("disable-sa", f"disable service account {self.sa}", lambda: self.call("POST", f"{self.sa_url}:disable", json={}))
+        self.attempt("label", f"label {name} quarantine=true", self.label)
+        self.halt()
+        # Evidence second. A failure here must not leave the VM running.
+        for disk, base in self.snaps.items():
+            self.attempt(f"snapshot:{base}", f"snapshot disk {disk} as {base}", lambda d=disk, b=base: self.snapshot(d, b))
+        if cfg["dry_run"]:
+            return
+        for check in [self.tagged] + ([self.disabled] if "disable-sa" in self.steps else []):
+            with contextlib.suppress(Exception):  # verify() reports it
+                self.until(check, 20)
+
+
 def quarantine(cfg, finding):
     t = finding_target(finding)
     if t["project"] not in (cfg["app_project"], cfg["app_project_number"]):
         raise Skip(f"instance is in {t['project']}, not the configured app project")
-    base = f"https://compute.googleapis.com/compute/v1/projects/{cfg['app_project']}/zones/{t['zone']}"
+    vm = f"https://compute.googleapis.com/compute/v1/projects/{cfg['app_project']}/zones/{t['zone']}/instances/{t['name']}"
     try:
-        inst = call("GET", f"{base}/instances/{t['name']}")
+        inst = call("GET", vm)
     except RuntimeError as e:
         if " 404 " in str(e):
             raise Skip(f"instance {t['name']} does not exist")
@@ -172,85 +411,17 @@ def quarantine(cfg, finding):
     if not cfg["tag_value"]:
         raise RuntimeError("QUARANTINE_TAG_VALUE is not configured")
 
-    tag = hashlib.sha256(finding.get("name", t["name"]).encode()).hexdigest()[:8]
-    done = []
-
-    # 1. Cut the network first: everything after this runs against an isolated VM.
-    def bind():
-        try:
-            op = call(
-                "POST",
-                f"https://{t['zone']}-cloudresourcemanager.googleapis.com/v3/tagBindings",
-                json={
-                    "parent": f"//compute.googleapis.com/projects/{cfg['app_project_number']}/zones/{t['zone']}/instances/{inst['id']}",
-                    "tagValue": cfg["tag_value"],
-                },
-            )
-            return op
-        except RuntimeError as e:
-            if "409" in str(e) or "ALREADY_EXISTS" in str(e):
-                return {}
-            raise
-
-    step(cfg, f"bind secure tag {cfg['tag_value']} to {t['name']} (deny-all firewall rule targets it)", bind)
-    done.append("tag")
-
-    # 2. Label, so the VM is findable and patch/inventory automation can skip it.
-    def label():
-        labels = dict(inst.get("labels") or {})
-        labels["quarantine"] = "true"
-        op = call(
-            "POST",
-            f"{base}/instances/{t['name']}/setLabels",
-            json={"labels": labels, "labelFingerprint": inst["labelFingerprint"]},
-        )
-        wait_zone_op(cfg["app_project"], t["zone"], op)
-
-    step(cfg, f"label {t['name']} quarantine=true", label)
-    done.append("label")
-
-    # 3. Preserve the disks before anything else changes.
-    for d in inst.get("disks", []):
-        disk = d["source"].rsplit("/", 1)[-1]
-        snap = f"quarantine-{disk}-{tag}"[:62]
-
-        def snapshot(disk=disk, snap=snap):
-            try:
-                op = call(
-                    "POST",
-                    f"{base}/disks/{disk}/createSnapshot",
-                    json={"name": snap, "labels": {"quarantine": "true", "source-instance": t["name"]}},
-                )
-                wait_zone_op(cfg["app_project"], t["zone"], op)
-            except RuntimeError as e:
-                if "409" not in str(e) and "alreadyExists" not in str(e):
-                    raise
-
-        step(cfg, f"snapshot disk {disk} as {snap}", snapshot)
-        done.append(f"snapshot:{snap}")
-
-    # 4. Detaching the service account needs the instance stopped.
-    def stop():
-        if inst.get("status") in ("TERMINATED", "STOPPING", "STOPPED"):
-            return
-        op = call("POST", f"{base}/instances/{t['name']}/stop")
-        wait_zone_op(cfg["app_project"], t["zone"], op)
-
-    step(cfg, f"stop {t['name']}", stop)
-    done.append("stop")
-
-    def detach():
-        op = call(
-            "POST",
-            f"{base}/instances/{t['name']}/setServiceAccount",
-            json={"email": "", "scopes": []},
-        )
-        wait_zone_op(cfg["app_project"], t["zone"], op)
-
-    if inst.get("serviceAccounts"):
-        step(cfg, f"detach service account from {t['name']}", detach)
-        done.append("detach-sa")
-    return {"action": "quarantine", "finding": finding.get("name"), "instance": t["name"], "steps": done, "dry_run": cfg["dry_run"]}
+    q = Quarantine(cfg, t, inst, finding)
+    q.run()
+    out = {"action": "quarantine", "finding": finding.get("name"), "instance": t["name"], "steps": q.steps, "dry_run": cfg["dry_run"]}
+    if cfg["dry_run"]:
+        return {**out, "outcome": "DRY_RUN"}
+    outcome, checks, evidence = q.verify()
+    out.update(outcome=outcome, containment=checks, evidence=evidence)
+    if outcome != "CONTAINED" or evidence["disks"] != "complete" or not evidence["labeled"]:
+        log.error(json.dumps({"event": "quarantine_incomplete", "severity": "ERROR", **out}))
+        raise Incomplete(f"{t['name']}: {outcome}, disk evidence {evidence['disks']}")
+    return out
 
 
 # ---- ops remediation ----------------------------------------------------------

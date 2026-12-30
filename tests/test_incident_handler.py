@@ -34,6 +34,7 @@ CFG = {
     "app_project_number": "111",
     "eligible_label": "role=mgmt",
     "tag_value": "tagValues/9",
+    "quarantine_sa": "sa@x",
     "gke_cluster": "gke-prod",
     "gke_location": "us-central1-a",
     "gke_pool": "pool-default",
@@ -82,19 +83,9 @@ class Quarantine(unittest.TestCase):
     def test_dry_run_reads_but_never_writes(self):
         out, rec = self.run_scc(CFG, {"name": "f1", "resourceName": VM, "state": "ACTIVE"}, {"instances/prod-mgmt": vm({"role": "mgmt"})})
         self.assertTrue(out["dry_run"])
-        self.assertEqual(out["steps"], ["tag", "label", "snapshot:quarantine-prod-mgmt-" + out["steps"][2].rsplit("-", 1)[1], "stop", "detach-sa"])
+        self.assertEqual(out["outcome"], "DRY_RUN")
+        self.assertEqual([x.split(":")[0] for x in out["steps"]], ["tag", "disable-sa", "label", "suspend", "snapshot"])
         self.assertTrue(all(m == "GET" for m, _ in rec.calls), rec.calls)
-
-    def test_live_runs_every_step_in_order(self):
-        cfg = dict(CFG, dry_run=False)
-        orig = handler.wait_zone_op
-        handler.wait_zone_op = lambda *a: {}
-        try:
-            _, rec = self.run_scc(cfg, {"name": "f1", "resourceName": VM}, {"instances/prod-mgmt": vm({"role": "mgmt"})})
-        finally:
-            handler.wait_zone_op = orig
-        order = [u.rsplit("/", 1)[-1] for m, u in rec.calls if m == "POST"]
-        self.assertEqual(order, ["tagBindings", "setLabels", "createSnapshot", "stop", "setServiceAccount"])
 
     def test_ineligible_instance_is_skipped(self):
         with self.assertRaises(handler.Skip):

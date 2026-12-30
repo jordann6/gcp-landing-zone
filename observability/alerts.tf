@@ -34,7 +34,7 @@ resource "google_monitoring_notification_channel" "ops" {
 
 locals {
   incident_policies    = ["gke-node-not-ready", "sql-instance-down", "edge-uptime"]
-  handler_log_policies = ["budget-threshold", "remediation-applied", "stale-secret"]
+  handler_log_policies = ["budget-threshold", "quarantine-incomplete", "remediation-applied", "stale-secret"]
 
   # Empty unless both switches are on.
   triage_channels = var.enable_triage_routing ? google_monitoring_notification_channel.incident[*].id : []
@@ -244,6 +244,15 @@ locals {
         threshold   = 0
         duration    = "0s"
       }
+      "quarantine-incomplete" = {
+        description = "A VM quarantine did not finish: containment is PARTIAL or FAILED, evidence is missing, or the run errored. It is retried for up to a day. Read jsonPayload.containment in the handler's quarantine_incomplete log entry (incident/ /scc route, ADR-0011)."
+        filter      = "metric.type=\"logging.googleapis.com/user/${google_logging_metric.handler_event["quarantine-incomplete"].name}\" AND resource.type=\"cloud_run_revision\""
+        aligner     = "ALIGN_SUM"
+        period      = "60s"
+        comparison  = "COMPARISON_GT"
+        threshold   = 0
+        duration    = "0s"
+      }
       "remediation-applied" = {
         description = "Event remediation changed a firewall rule or an IAM policy (incident/ /asset route, live mode)."
         filter      = "metric.type=\"logging.googleapis.com/user/${google_logging_metric.handler_event["remediation-applied"].name}\" AND resource.type=\"cloud_run_revision\""
@@ -280,8 +289,10 @@ locals {
 # Handler events beyond the stale-secret check, one counter each.
 resource "google_logging_metric" "handler_event" {
   for_each = var.enable_incident_channel ? {
-    "budget-threshold"    = "jsonPayload.event=\"budget_threshold\""
-    "remediation-applied" = "jsonPayload.event=\"handled\" AND jsonPayload.action=~\"^remediate_\" AND jsonPayload.dry_run=false"
+    "budget-threshold" = "jsonPayload.event=\"budget_threshold\""
+    # The second half catches a run that broke before it could report.
+    "quarantine-incomplete" = "(jsonPayload.event=\"quarantine_incomplete\" OR (jsonPayload.event=\"failed\" AND jsonPayload.route=\"/scc\"))"
+    "remediation-applied"   = "jsonPayload.event=\"handled\" AND jsonPayload.action=~\"^remediate_\" AND jsonPayload.dry_run=false"
   } : {}
 
   project = local.logging_project

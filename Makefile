@@ -143,7 +143,7 @@ test-incident: ## Publish a sample finding and alerts to the topics; prove the h
 
 .PHONY: test-handler
 test-handler: ## Unit tests for the incident handler (stubbed APIs, no credentials)
-	python3 -m unittest tests.test_incident_handler tests.test_handler_remediation
+	python3 -m unittest tests.test_incident_handler tests.test_handler_remediation tests.test_quarantine
 
 .PHONY: test-triage
 test-triage: ## Unit tests for incident triage: replayed alerts, stubbed APIs, no credentials (needs PyYAML)

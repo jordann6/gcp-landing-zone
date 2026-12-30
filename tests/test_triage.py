@@ -458,7 +458,7 @@ class Map(unittest.TestCase):
         names |= {"lz-slo-orders-api-" + n for n in re.findall(r'^    "([a-z]+-burn)" = \{', (ROOT / "slo/main.tf").read_text(), re.M)}
         self.assertGreater(len(names), 14)
         # Raised from the incident handler's own log, so never routed to triage.
-        names -= {"lz-ops-budget-threshold", "lz-ops-remediation-applied", "lz-ops-stale-secret"}
+        names -= {"lz-ops-budget-threshold", "lz-ops-quarantine-incomplete", "lz-ops-remediation-applied", "lz-ops-stale-secret"}
         mapped = {p["name"] for s in SMAP.services.values() for p in s.get("policies") or []}
         self.assertEqual(names, mapped)
 

@@ -38,6 +38,10 @@ locals {
   tag_value       = local.net.quarantine_tags[local.app.host]
   deploy          = var.image != ""
 
+  # The identity quarantine may disable. Empty while compute/ is not deployed, and
+  # the grant goes when the account does, so re-apply this root after compute/.
+  vm_sa = try(data.terraform_remote_state.compute.outputs.management_vm.service_account, "")
+
   # Event remediation acts in this environment's app project and its Shared VPC
   # hosts (where the VPC firewall rules live), nowhere else.
   remediate = merge(
@@ -125,7 +129,7 @@ resource "google_project_iam_custom_role" "quarantine" {
   project     = local.app_project
   role_id     = "lzIncidentQuarantine"
   title       = "Incident: quarantine a VM"
-  description = "Tag, label, snapshot, stop and detach the service account of a VM."
+  description = "Tag, suspend or stop, label and snapshot a VM."
   permissions = [
     "compute.disks.createSnapshot",
     "compute.disks.get",
@@ -134,8 +138,8 @@ resource "google_project_iam_custom_role" "quarantine" {
     "compute.instances.get",
     "compute.instances.listTagBindings",
     "compute.instances.setLabels",
-    "compute.instances.setServiceAccount",
     "compute.instances.stop",
+    "compute.instances.suspend",
     "compute.snapshots.create",
     "compute.snapshots.get",
     "compute.snapshots.setLabels",
@@ -193,6 +197,30 @@ resource "google_project_iam_custom_role" "web_heal" {
     "container.deployments.get",
     "container.deployments.update",
   ]
+}
+
+# Disabling the VM's service account blocks tokens already copied off it, which
+# detaching the account does not. Granted on that one account, never on the
+# project, and without the permission to enable it again: that is left to a
+# person. (The remediate role below can edit this project's IAM policy, so this
+# limits mistakes, not a compromised handler. ADR-0008 covers that trade-off.)
+resource "google_project_iam_custom_role" "disable_vm_sa" {
+  project     = local.app_project
+  role_id     = "lzIncidentDisableVmSa"
+  title       = "Incident: disable the quarantined VM's service account"
+  description = "Read and disable one service account. No enable, no keys, no tokens."
+  permissions = [
+    "iam.serviceAccounts.disable",
+    "iam.serviceAccounts.get",
+  ]
+}
+
+resource "google_service_account_iam_member" "disable_vm_sa" {
+  for_each = local.vm_sa == "" ? {} : { vm = local.vm_sa }
+
+  service_account_id = "projects/${local.app_project}/serviceAccounts/${each.value}"
+  role               = google_project_iam_custom_role.disable_vm_sa.name
+  member             = google_service_account.incident.member
 }
 
 # Event remediation, one custom role per project in scope. setIamPolicy is the
@@ -315,6 +343,10 @@ resource "google_cloud_run_v2_service" "incident" {
         value = local.tag_value
       }
       env {
+        name  = "QUARANTINE_SERVICE_ACCOUNT"
+        value = local.vm_sa
+      }
+      env {
         name  = "GKE_CLUSTER"
         value = local.wl.cluster.name
       }
@@ -356,6 +388,7 @@ resource "google_cloud_run_v2_service" "incident" {
   depends_on = [
     google_project_iam_member.incident,
     google_project_iam_member.remediate,
+    google_service_account_iam_member.disable_vm_sa,
     google_tags_tag_value_iam_member.incident,
   ]
 }
@@ -390,7 +423,7 @@ resource "google_pubsub_subscription" "incident" {
   name    = "incident-${each.key}"
   topic   = each.value.topic
 
-  # A quarantine stops a VM, which can take a minute or two.
+  # A quarantine suspends a VM and waits for its snapshots, which can take minutes.
   ack_deadline_seconds       = 300
   message_retention_duration = "86400s"
 
