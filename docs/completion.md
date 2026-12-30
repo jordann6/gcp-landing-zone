@@ -181,6 +181,7 @@ Deployed without `workload/`, proven, and destroyed the same day.
 | Open connection | A connection on the probe VM, opened before the tag, still worked after it. New connections were cut |
 | `make test-quarantine-alert` | 16 passed, 0 failed. PARTIAL with the tag and halt confirmed and the account named; `lz-ops-quarantine-incomplete` opened; the retry reached CONTAINED after the permission came back, with no new finding |
 | Alert delay | 3m12s and 3m27s from the first incomplete run to the open alert |
+| Alert email | The alert from the broken run reached the ops inbox, confirmed by hand because Monitoring keeps no record of a sent email |
 | Teardown | 343 resources destroyed, then `verify-teardown.sh` 14 passed, 0 failed |
 
 What it changed:
@@ -198,8 +199,8 @@ What it changed:
    (`CONCURRENT_POLICY_CHANGES`) and one PAM entitlement on a new folder. Five
    alert policies needed one too, waiting for their log metrics.
 
-Not proven: the longer waits above, the fallback to stop (suspend worked both
-times), and delivery of the alert email, which Monitoring keeps no record of.
+Not proven: the longer waits above, and the fallback to stop, because suspend
+worked both times.
 
 ## Session for the 2026-11-18 additions
 
