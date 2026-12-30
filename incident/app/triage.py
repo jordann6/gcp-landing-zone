@@ -54,6 +54,9 @@ BOARD_MAX = 500
 # newest alerts and gives the total.
 INCIDENT_MAX = 500
 NOTICE_ALERTS = 50
+# What one email shows. A label extracted from a log entry holds 1024 characters.
+EMAIL_SUSPECTS = 3
+EMAIL_CHARS = 900
 
 
 class Busy(Exception):
@@ -108,6 +111,7 @@ def parse(payload, smap, now, message_id=""):
         started = now
     if not now - BOARD_SECONDS <= started <= now + 60:
         started = now  # missing or absurd: use the arrival time
+    closed = inc.get("state") == "closed"
     return {
         "key": hashlib.sha256(iid.encode("utf-8", "replace")).hexdigest()[:32],
         "id": clean(iid),
@@ -116,7 +120,9 @@ def parse(payload, smap, now, message_id=""):
         "severity": severity,
         "started_at": started,
         "summary": clean(inc.get("summary")),
-        "state": "closed" if inc.get("state") == "closed" else "open",
+        "state": "closed" if closed else "open",
+        # When Monitoring sent it. A reopened alert keeps its id and start time.
+        "sent": payload.get("_published") or (now if closed else started),
     }
 
 
@@ -183,6 +189,7 @@ def merge(txn, cfg, board, matches):
         incident["episode"] = max(incident["episode"], gone["episode"])
         told = [s for s in (incident["notified_severity"], gone["notified_severity"]) if s]
         incident["notified_severity"] = max(told, key=servicemap.rank, default=None)
+        incident["told"] = sorted({*incident["told"], *gone["told"]})
         incident["merged"] = [*incident["merged"], gone["id"]]
         txn.set(f"incidents/{gone['id']}", {**gone, "merged_into": incident["id"], "status": "merged"})
         board.remove(row)
@@ -195,17 +202,23 @@ def record(txn, cfg, smap, alert, now):
     apath = f"alerts/{alert['key']}"
     bpath = f"boards/{cfg['env']}"
     seen = txn.get(apath)
-    if seen and seen.get("done"):
+    known = bool(seen and seen.get("incident"))
+    # Sent after the last open we know of: it closed and opened again, even if
+    # that close has not arrived yet, or a later one already has.
+    again = known and alert["sent"] > seen["sent"]
+    if known and seen.get("done") and not again:
         return None
     if seen and seen.get("lease_until", 0) > now:
         raise Busy(f"alert {alert['id']} is being processed")
     lease = {"lease_until": now + LEASE_SECONDS}
-    if seen and seen.get("incident"):  # a worker died part way: resume
+    if again:
+        return reopen(txn, smap, alert, seen, lease)
+    if known:  # a worker died part way: resume
         txn.set(apath, {**seen, **lease})
         return follow(txn, seen["incident"])
 
     # The close can overtake the open. Keep the alert, already closed.
-    alert = {**alert, "state": "closed" if seen and seen.get("state") == "closed" else "open"}
+    alert = {**alert, "state": "closed" if seen and alert["sent"] <= seen["closed_at"] else "open"}
     # Every alert in the environment reads and writes the one board document, so
     # two simultaneous alerts cannot both decide to open an incident.
     board = [r for r in (txn.get(bpath) or {}).get("rows", []) if r["last_at"] > now - BOARD_SECONDS]
@@ -227,6 +240,7 @@ def record(txn, cfg, smap, alert, now):
             "merged": [],
             "changes": None,
             "notified_severity": None,
+            "told": [],
         }
         row = {"id": incident["id"]}
         board.append(row)
@@ -239,12 +253,32 @@ def record(txn, cfg, smap, alert, now):
     return incident
 
 
+def reopen(txn, smap, alert, seen, lease):
+    """The same alert is failing again. It stays in its incident. If that had
+    recovered, this is a new episode, and people hear about it again."""
+    incident = follow(txn, seen["incident"])
+    if not open_severity(incident):
+        incident["episode"] += 1
+    state = "closed" if alert["sent"] <= seen.get("closed_at", 0) else "open"
+    for a in incident["alerts"]:
+        if a["key"] == alert["key"]:
+            a.update(state=state, episode=incident["episode"], reopened_at=alert["sent"])
+    refresh(incident, smap)
+    txn.set(f"incidents/{incident['id']}", incident)
+    txn.set(f"alerts/{alert['key']}", {**seen, **lease, "state": state, "sent": alert["sent"], "done": False, "notice": None})
+    return incident
+
+
 def close(txn, smap, alert):
     """Mark the alert closed. The incident resolves when all of them are."""
     apath = f"alerts/{alert['key']}"
     seen = txn.get(apath)
-    if not (seen and seen.get("incident")):
-        txn.set(apath, {**(seen or alert), "state": "closed"})
+    known = bool(seen and seen.get("incident"))
+    if known and alert["sent"] < seen["sent"]:
+        return {"action": "late_close", "alert": alert["id"]}  # it has reopened since
+    closed_at = max(alert["sent"], (seen or {}).get("closed_at", 0))
+    if not known:
+        txn.set(apath, {**(seen or alert), "state": "closed", "closed_at": closed_at})
         return {"action": "closed_before_open", **{k: alert[k] for k in ("id", "policy", "service", "severity", "summary")}}
     incident = follow(txn, seen["incident"])
     for a in incident["alerts"]:
@@ -252,7 +286,7 @@ def close(txn, smap, alert):
             a["state"] = "closed"
     refresh(incident, smap)
     lower_notified(incident)
-    txn.set(apath, {**seen, "state": "closed"})
+    txn.set(apath, {**seen, "state": "closed", "closed_at": closed_at})
     txn.set(f"incidents/{incident['id']}", incident)
     return {"action": "alert_closed", "alert": alert["id"], "incident": incident["id"], "status": incident["status"]}
 
@@ -265,7 +299,7 @@ def lower_notified(incident):
     the next one at that level is news again."""
     now, told = open_severity(incident), incident["notified_severity"]
     if not now:
-        incident["notified_severity"] = None
+        incident["notified_severity"], incident["told"] = None, []
     elif told and servicemap.rank(now) < servicemap.rank(told):
         incident["notified_severity"] = now
 
@@ -291,14 +325,49 @@ def settle(txn, alert, incident_id, found):
             seen["notice"] = "incident_opened"
         elif servicemap.rank(incident["severity"]) > servicemap.rank(told):
             seen["notice"] = "incident_escalated"
+        elif alert["severity"] == "critical" and alert["service"] not in incident["told"]:
+            # Often the cause: a node alert opens minutes after the edge alert.
+            seen["notice"] = "incident_spread"
         else:
             seen["notice"] = "incident_updated"
+        if seen["notice"] != "incident_updated":
+            incident["told"] = sorted({*incident["told"], *(a["service"] for a in current(incident) if a["severity"] == "critical")})
         if told is None or servicemap.rank(incident["severity"]) > servicemap.rank(told):
             incident["notified_severity"] = incident["severity"]
         lower_notified(incident)
     txn.set(apath, seen)
     txn.set(f"incidents/{incident['id']}", incident)
     return seen["notice"], incident
+
+
+def email(incident, alert, listed, said):
+    """The notice as short flat strings, because an alert policy can only extract
+    single fields. The text is already reduced to plain characters (changes.clean),
+    without the brackets and backticks a Markdown link or code span needs."""
+
+    def cut(text):
+        return text if len(text) <= EMAIL_CHARS else text[: EMAIL_CHARS - 3] + "..."
+
+    names = sorted({f"{a['policy']} ({a['state']})" for a in listed})
+    out = {
+        "incident": incident["id"],
+        "level": incident["severity"],
+        # Google sends equal labels once. This tells a reopened alert's email apart.
+        "sent": iso(alert["sent"]),
+        "first": incident["likely_first_service"],
+        "alerts": cut(f"{len(incident['alerts'])}: {', '.join(names)}"),
+        "searched": cut(said),
+    }
+    found = incident["changes"]["suspects"]
+    for i in range(EMAIL_SUSPECTS):
+        s = found[i] if i < len(found) else None
+        order = "after the first alert" if s and s["after_first_alert"] else f"{s['minutes_before_next_alert']} min before the next alert" if s else ""
+        out[f"suspect_{i + 1}"] = (
+            cut(f"{s['at']}, {order}: {s['method']} on {s['resource']} by {s['who']}" + (" (failed)" if s["failed"] else "") + f". {s['link']}")
+            if s
+            else "none"
+        )
+    return out
 
 
 def notice(kind, incident, alert):
@@ -330,6 +399,7 @@ def notice(kind, incident, alert):
         "alert_count": len(incident["alerts"]),
         "alerts": [{**{k: a[k] for k in ("id", "policy", "service", "severity", "state", "summary")}, "started_at": iso(a["started_at"])} for a in listed],
         "changes": ch,
+        "email": email(incident, alert, listed, said),
     }
 
 
@@ -371,7 +441,7 @@ def release(db, alert, lease_until):
 
 def work(cfg, smap, db, api, now, alert, incident):
     incident_id, active = incident["id"], current(incident)
-    found = changes.lookup(api, cfg["view"], cfg["projects"], smap, incident["alerting_services"], [a["started_at"] for a in active], cfg["lookback_min"], now)
+    found = changes.lookup(api, cfg["view"], cfg["projects"], smap, incident["alerting_services"], [a.get("reopened_at", a["started_at"]) for a in active], cfg["lookback_min"], now)
     found.update(episode=incident["episode"], alerts_known=len(incident["alerts"]))
     kind, incident = db.transact(lambda t: settle(t, alert, incident_id, found))
     out = notice(kind, incident, alert)
@@ -379,7 +449,10 @@ def work(cfg, smap, db, api, now, alert, incident):
 
     def finish(t):
         path = f"alerts/{alert['key']}"
-        t.set(path, {**t.get(path), "done": True})
+        seen = t.get(path)
+        # Only our own lease: a later worker may be handling a reopened alert.
+        if seen.get("lease_until") == now + LEASE_SECONDS:
+            t.set(path, {**seen, "done": True, "lease_until": 0})
 
     db.transact(finish)
     return {"action": kind, "alert": alert["id"], "incident": incident["id"]}

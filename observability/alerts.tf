@@ -42,6 +42,10 @@ locals {
 
   # Empty unless both switches are on.
   triage_channels = var.enable_triage_routing ? google_monitoring_notification_channel.incident[*].id : []
+
+  # Email for the policies that reach incident-triage. With one email per incident
+  # on, triage sends it (triage.tf), and these only publish.
+  routed_email = var.one_email_per_incident ? [] : google_monitoring_notification_channel.ops[*].id
 }
 
 resource "google_monitoring_notification_channel" "incident" {
@@ -342,7 +346,7 @@ resource "google_monitoring_alert_policy" "threshold" {
   }
 
   notification_channels = concat(
-    google_monitoring_notification_channel.ops[*].id,
+    contains(local.handler_log_policies, each.key) ? google_monitoring_notification_channel.ops[*].id : local.routed_email,
     contains(local.incident_policies, each.key) ? google_monitoring_notification_channel.incident[*].id : (
       contains(local.handler_log_policies, each.key) ? [] : local.triage_channels
     ),
@@ -456,7 +460,7 @@ resource "google_monitoring_alert_policy" "mgmt_uptime" {
   }
 
   notification_channels = concat(
-    google_monitoring_notification_channel.ops[*].id,
+    local.routed_email,
     local.triage_channels,
   )
 

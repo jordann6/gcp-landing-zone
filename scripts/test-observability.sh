@@ -49,7 +49,14 @@ done < <(jq -r '.[]' <<<"$EXPECTED")
 if [ -n "$CHANNEL" ] && [ "$CHANNEL" != "null" ]; then
 	N="$(jq --arg c "$CHANNEL" '[.alertPolicies[]? | select(.displayName | startswith("lz-ops-")) | select(.notificationChannels // [] | index($c))] | length' <<<"$POLICIES")"
 	T="$(jq '[.alertPolicies[]? | select(.displayName | startswith("lz-ops-"))] | length' <<<"$POLICIES")"
-	[ "$N" = "$T" ] && [ "$T" != "0" ] && ok "all $T ops policies notify the ops channel" || bad "ops channel on $N of $T ops policies"
+	# With one email per incident, the rest publish to incident-triage instead.
+	VIA="$(jq --arg c "$CHANNEL" --arg i "$(tfjson observability incident_channel | jq -r '. // "none"')" '[.alertPolicies[]? | select(.displayName | startswith("lz-ops-")) | select((.notificationChannels // [] | index($c) | not) and (.notificationChannels // [] | index($i)))] | length' <<<"$POLICIES")"
+	[ $((N + VIA)) = "$T" ] && [ "$T" != "0" ] && ok "all $T ops policies reach a person ($N by email, $VIA through incident-triage)" || bad "$((T - N - VIA)) of $T ops policies reach nobody"
+	if [ "$VIA" != "0" ]; then
+		jq -e --arg c "$CHANNEL" '[.alertPolicies[]? | select(.displayName | IN("lz-ops-incident-critical", "lz-ops-incident-warning", "lz-ops-triage-stalled", "lz-ops-triage-gap", "lz-ops-incident-emails")) | select(.notificationChannels // [] | index($c))] | length == 5' <<<"$POLICIES" >/dev/null &&
+			ok "the incident emails and their watchdogs are on" || bad "alerts go to incident-triage, but an incident email or watchdog policy is missing"
+		gcloud pubsub subscriptions describe incident-triage --project="$LOGGING" "$IMP" >/dev/null 2>&1 && ok "incident-triage has its subscription" || bad "incident-triage has no subscription, so these alerts reach nobody"
+	fi
 else
 	skip "no ops channel (ops_alert_email empty): policies have no recipient"
 fi

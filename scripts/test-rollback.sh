@@ -147,10 +147,17 @@ done
 [ -n "$CLOSED" ] && ok "$POLICY closed" || bad "$POLICY is still open"
 
 section "Numbers"
-ALL="$( (alerts "$LOGGING" "$START"; alerts "$PROJECT" "$START") | jq -sc 'add // []')"
+ALL="$( (alerts "$LOGGING" "$START"; alerts "$PROJECT" "$START") | jq -sc 'add // [] | map(select(.policy | startswith("lz-ops-incident-") | not))')"
 INCIDENTS="$(gcloud logging read "resource.type=\"cloud_run_revision\" AND resource.labels.service_name=\"incident-triage\" AND timestamp>=\"$START\" AND jsonPayload.event=\"incident_opened\"" \
 	--project="$LOGGING" --format=json "$IMP" 2>/dev/null | jq '[.[].jsonPayload.incident] | unique | length')"
 echo "        alerts opened: $(jq length <<<"$ALL") ($(jq -r '[.[].policy] | unique | join(", ")' <<<"$ALL")); incidents: ${INCIDENTS:-unknown}"
+EMAILS="$(gcloud logging read "resource.type=\"cloud_run_revision\" AND resource.labels.service_name=\"incident-triage\" AND timestamp>=\"$START\" AND jsonPayload.event=(\"incident_opened\" OR \"incident_escalated\" OR \"incident_spread\")" \
+	--project="$LOGGING" --format=json "$IMP" 2>/dev/null | jq length)"
+if tfjson observability alert_policies | jq -e '[.[]] | index("lz-ops-incident-critical") != null' >/dev/null; then
+	OPENED="$(alerts "$LOGGING" "$START" | jq '[.[] | select(.policy == "lz-ops-incident-critical")] | length')"
+	[ "${OPENED:-0}" -ge 1 ] && ok "lz-ops-incident-critical opened, which is what sends the email" || bad "lz-ops-incident-critical did not open, so no email was sent"
+fi
+echo "        incident emails due with one_email_per_incident: ${EMAILS:-unknown} (check the inbox by hand)"
 echo "        from the bad release serving: suspect named ${SUSPECT:-never}s, recovered ${UP:-never}s, alert closed ${CLOSED:-never}s"
 
 cleanup

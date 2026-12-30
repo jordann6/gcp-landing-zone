@@ -77,7 +77,7 @@ resource "google_monitoring_alert_policy" "edge_uptime" {
   }
 
   notification_channels = concat(
-    google_monitoring_notification_channel.ops[*].id,
+    local.routed_email,
     google_monitoring_notification_channel.incident[*].id,
   )
 

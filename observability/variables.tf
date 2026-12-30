@@ -89,3 +89,14 @@ variable "orders_min_requests" {
   type        = number
   default     = 50
 }
+
+variable "one_email_per_incident" {
+  description = "Email once per incident, with the likely first service and the recent changes, instead of once per alert. A new email follows only when it gets more severe or a critical alert opens on another service. Needs enable_incident_channel and enable_triage_routing here, and enable_triage in incident/. lz-ops-triage-stalled and lz-ops-triage-gap email if triage stops working."
+  type        = bool
+  default     = false
+
+  validation {
+    condition     = !var.one_email_per_incident || (var.enable_incident_channel && var.enable_triage_routing && var.ops_alert_email != "")
+    error_message = "one_email_per_incident needs enable_incident_channel, enable_triage_routing and ops_alert_email. Without them the alerts would reach nobody."
+  }
+}
