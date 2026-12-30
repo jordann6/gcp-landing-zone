@@ -1,0 +1,15 @@
+{
+  "comment": "A replayed outage. Alerts are listed in the order they fire: edge after 1 minute, web restarts, then the node pool after 5. Audit entries follow the shape of Admin Activity logs. All names are examples.",
+  "alerts": [
+    { "incident_id": "0.edge", "policy_name": "lz-ops-edge-uptime", "started_at": 1798545600, "state": "open", "summary": "Edge failing uptime checks", "resource": { "type": "uptime_url", "labels": { "host": "203.0.113.10" } } },
+    { "incident_id": "0.web", "policy_name": "lz-ops-gke-container-restarts", "started_at": 1798545660, "state": "open", "summary": "web restarted", "resource": { "type": "k8s_container", "labels": { "namespace_name": "app", "container_name": "web" } } },
+    { "incident_id": "0.node", "policy_name": "lz-ops-gke-node-not-ready", "started_at": 1798545840, "state": "open", "summary": "node not ready", "resource": { "type": "k8s_node", "labels": { "cluster_name": "gke-prod" } } }
+  ],
+  "entries": [
+    { "timestamp": "2026-12-29T11:55:00.123456789Z", "protoPayload": { "serviceName": "container.googleapis.com", "methodName": "google.container.v1.ClusterManager.UpdateNodePool", "resourceName": "projects/app-prod-x/zones/us-central1-a/clusters/gke-prod/nodePools/pool-default", "authenticationInfo": { "principalEmail": "sa-terraform@seed.iam.gserviceaccount.com" }, "requestMetadata": { "callerSuppliedUserAgent": "Terraform/1.11.3" } }, "operation": { "id": "op-1", "first": true } },
+    { "timestamp": "2026-12-29T11:57:00Z", "protoPayload": { "serviceName": "container.googleapis.com", "methodName": "google.container.v1.ClusterManager.UpdateNodePool", "resourceName": "projects/app-prod-x/zones/us-central1-a/clusters/gke-prod/nodePools/pool-default", "authenticationInfo": { "principalEmail": "sa-terraform@seed.iam.gserviceaccount.com" } }, "operation": { "id": "op-1", "last": true } },
+    { "timestamp": "2026-12-29T11:40:00Z", "protoPayload": { "serviceName": "k8s.io", "methodName": "io.k8s.apps.v1.deployments.patch", "resourceName": "apps/v1/namespaces/app/deployments/web", "authenticationInfo": { "principalEmail": "operator@example.com" } } },
+    { "timestamp": "2026-12-29T11:59:00Z", "protoPayload": { "serviceName": "run.googleapis.com", "methodName": "google.cloud.run.v2.Services.UpdateService", "resourceName": "projects/app-prod-x/locations/us-central1/services/orders-api", "authenticationInfo": { "principalEmail": "operator@example.com" } } },
+    { "timestamp": "2026-12-29T11:50:00Z", "protoPayload": { "serviceName": "compute.googleapis.com", "methodName": "v1.compute.firewalls.patch", "resourceName": "projects/net-prod-r/global/firewalls/allow-lb", "authenticationInfo": { "principalEmail": "operator@example.com" } } }
+  ]
+}
