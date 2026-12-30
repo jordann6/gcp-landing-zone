@@ -116,6 +116,13 @@ billing export. The session found 11 issues, all fixed or documented; see
 [docs/completion.md](docs/completion.md#proof-2026-11-18). ADRs 0006 to 0009
 record the decisions.
 
+Added 2026-12-29: incident triage, a second Cloud Run service in `incident/`
+that groups related ops alerts into one incident and lists recent changes as
+suspects ([ADR-0010](docs/adr/0010-incident-triage-as-a-separate-service.md)).
+It is covered by local tests with stubbed APIs, with the replay and race tests
+also run against the Firestore emulator. It is off by default and has not been
+deployed or proven live.
+
 ## Full diagram
 
 ![GCP landing zone full architecture](docs/architecture.png)
@@ -133,8 +140,8 @@ baseline. Read it top to bottom.
 | `image/` | Golden image supply: Artifact Registry remote repos over the Ubuntu archive, a bake VPC with no internet route, the bake identity, `compute.imageUser` for consuming projects | Pennies |
 | `workload/` | Paved road in `app-prod`: private GKE, Cloud SQL HA + DR replica, Secret Manager, Artifact Registry, Binary Authorization, backup vault | Hourly |
 | `compute/` | One hardened e2-micro management VM in `app-prod` (golden image, IAP + OS Login, no external IP) and a weekly OS Config patch deployment | Hourly |
-| `observability/` | Metrics scope, ops alert policies, the edge uptime check and its self-heal alert, handler-event alerts (budget threshold, remediation applied) | About $0 |
-| `incident/` | Private Cloud Run handler: SCC quarantine, ops runbooks (GKE resize, Cloud SQL failover, edge self-heal), event remediation from the asset feed, budget notifications | About $0 |
+| `observability/` | Metrics scope, ops alert policies, the edge uptime check and its self-heal alert, handler-event alerts (budget threshold, remediation applied), optional alert routing to triage | About $0 |
+| `incident/` | Private Cloud Run handler: SCC quarantine, ops runbooks (GKE resize, Cloud SQL failover, edge self-heal), event remediation from the asset feed, budget notifications. Optional triage service that groups ops alerts and lists recent changes | About $0 |
 | `rotation/` | Secret rotator on Cloud Run inside the perimeter (Direct VPC egress), pushed `SECRET_ROTATE` from the secret's topic | About $0 |
 | `edge/` | Reserved global address and Cloud Armor policy (WAF, per-IP throttle). The GKE Ingress in `workload/k8s/40-edge.yaml` builds the load balancer | Hourly while the LB exists |
 | `slo/` | orders-api on Cloud Run, a request-based 99% SLO, fast and slow multi-window burn-rate pages | About $0 |
