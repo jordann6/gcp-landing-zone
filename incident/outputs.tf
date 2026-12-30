@@ -30,3 +30,17 @@ output "handler" {
 output "quarantine_tag_value" {
   value = local.tag_value
 }
+
+output "triage" {
+  description = "Deployed triage service, or null when enable_triage is off or the image does not exist yet."
+  value = var.enable_triage && local.deploy ? {
+    name            = google_cloud_run_v2_service.triage["triage"].name
+    uri             = google_cloud_run_v2_service.triage["triage"].uri
+    project         = local.logging_project
+    region          = var.region
+    service_account = google_service_account.triage["triage"].email
+    ops_sub         = google_pubsub_subscription.triage["triage"].name
+    log_view        = "projects/${local.logging_project}/locations/${var.region}/buckets/${local.audit_bucket}/views/${local.audit_view}"
+    database        = google_firestore_database.incidents["triage"].name
+  } : null
+}

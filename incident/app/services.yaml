@@ -1,0 +1,97 @@
+# What depends on what, and which alert belongs to which service.
+#
+# Taken from the code, not from a diagram:
+#   edge -> web         the GKE Ingress sends to the web Service (workload/k8s/40-edge.yaml)
+#   web -> gke-nodes    web is a Deployment on the one node pool
+#   web has NO path to cloud-sql: it is stock nginx, carries no tier: app label,
+#   and the namespace is default-deny (workload/k8s/10-netpol.yaml)
+#   cloud-sql    its clients are Jobs and the secret rotator (rotation/), which has no
+#                alert of its own but can break logins, so its releases count here
+#   orders-api stands alone       slo/app/app.py calls nothing
+#
+# policies   alert policy display name -> severity (critical, warning, info).
+#            The Monitoring policies set no severity, so it is decided here.
+#            "when" narrows a policy by resource label; the first match wins,
+#            in the order services are listed.
+# changes    which audit log entries touch the service: API name plus a regular
+#            expression searched in the resource name. Used only for ranking.
+#
+# A policy missing from this file is not dropped. It opens its own incident,
+# marked unmapped. tests/test_triage.py fails if a policy in observability/ or
+# slo/ is missing here.
+
+services:
+  edge:
+    depends_on: [web]
+    policies:
+      - { name: lz-ops-edge-uptime, severity: critical }
+    changes:
+      - { api: compute.googleapis.com, resource: "/(securityPolicies|urlMaps|backendServices|forwardingRules|addresses|targetHttpProxies)/" }
+      - { api: k8s.io, resource: "namespaces/app/(ingresses|backendconfigs)/" }
+
+  web:
+    depends_on: [gke-nodes]
+    policies:
+      - { name: lz-ops-gke-container-restarts, severity: warning, when: { container_name: web } }
+    changes:
+      - { api: k8s.io, resource: "namespaces/app/(deployments|services|configmaps|networkpolicies)/" }
+
+  gke-workloads:
+    depends_on: [gke-nodes]
+    policies:
+      - { name: lz-ops-gke-container-restarts, severity: warning }
+    changes:
+      - { api: k8s.io, resource: "namespaces/[^/]+/(deployments|statefulsets|daemonsets|configmaps)/" }
+
+  gke-nodes:
+    policies:
+      - { name: lz-ops-gke-node-not-ready, severity: critical }
+    changes:
+      - { api: container.googleapis.com, resource: "/clusters/" }
+      - { api: compute.googleapis.com, resource: "/(instanceGroupManagers|instanceTemplates|instances)/gk[e3]-" }
+      - { api: k8s.io, resource: "(^|/)nodes/" }
+
+  cloud-sql:
+    policies:
+      - { name: lz-ops-sql-instance-down, severity: critical }
+      - { name: lz-ops-sql-failover, severity: warning }
+      - { name: lz-ops-sql-cpu-high, severity: warning }
+      - { name: lz-ops-sql-disk-high, severity: warning }
+      - { name: lz-ops-sql-replication-lag, severity: warning }
+    changes:
+      - { api: cloudsql.googleapis.com, resource: "." }
+      - { api: sqladmin.googleapis.com, resource: "." }
+      - { api: run.googleapis.com, resource: "/services/secret-rotator$" }
+
+  orders-api:
+    policies:
+      - { name: lz-slo-orders-api-fast-burn, severity: critical }
+      - { name: lz-slo-orders-api-slow-burn, severity: warning }
+    changes:
+      - { api: run.googleapis.com, resource: "/services/orders-api$" }
+
+  network-egress:
+    policies:
+      - { name: lz-ops-nat-port-exhaustion, severity: warning }
+      - { name: lz-ops-nat-allocation-failed, severity: warning }
+      - { name: lz-ops-ngfw-egress-deny-spike, severity: warning }
+    changes:
+      - { api: compute.googleapis.com, resource: "/(routers|firewallPolicies|networkFirewallPolicies)/" }
+
+  mgmt-vm:
+    policies:
+      - { name: lz-ops-mgmt-vm-down, severity: warning }
+      - { name: lz-ops-mgmt-vm-patch-failure, severity: warning }
+    changes:
+      - { api: compute.googleapis.com, resource: "/instances/[^/]*mgmt[^/]*$" }
+      - { api: osconfig.googleapis.com, resource: "." }
+
+# Changes that can break any service: network rules, IAM, perimeter, org policy.
+shared_changes:
+  - { api: compute.googleapis.com, resource: "/(firewalls|firewallPolicies|networkFirewallPolicies|routes|networks|subnetworks)/" }
+  - { api: accesscontextmanager.googleapis.com, resource: "." }
+  - { api: orgpolicy.googleapis.com, resource: "." }
+  - { api: cloudresourcemanager.googleapis.com, resource: "." }
+  - { api: iam.googleapis.com, resource: "." }
+  - { api: secretmanager.googleapis.com, resource: "." }
+  - { api: cloudkms.googleapis.com, resource: "." }

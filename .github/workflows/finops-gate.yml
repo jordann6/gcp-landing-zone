@@ -45,7 +45,10 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Test cost gate
-        run: python3 -m unittest discover -s tests -v
+        run: |
+          # The triage tests read incident/app/services.yaml. Same pin as the image.
+          python3 -m pip install --quiet "$(grep '^PyYAML==' incident/app/requirements.txt)"
+          python3 -m unittest discover -s tests -v
 
       - name: Setup Infracost
         uses: infracost/actions/setup@v3

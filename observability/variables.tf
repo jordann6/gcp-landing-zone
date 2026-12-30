@@ -65,3 +65,9 @@ variable "enable_edge_uptime" {
   type        = bool
   default     = false
 }
+
+variable "enable_triage_routing" {
+  description = "Publish the GKE, Cloud SQL, NAT, firewall, management VM and edge alerts, not only the three with a runbook, to the incident topic so incident-triage can group them. Needs enable_incident_channel here and enable_triage in incident/. Does nothing on its own."
+  type        = bool
+  default     = false
+}
