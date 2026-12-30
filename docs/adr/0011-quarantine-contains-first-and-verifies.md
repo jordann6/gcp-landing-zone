@@ -89,6 +89,7 @@ a compromised handler, which can still edit the project's IAM policy (ADR-0008).
   contains the VM. A request Cloud Run cuts off without a log line does not.
 - Not proven live: suspend on the hardened image, snapshotting a suspended VM,
   and how long a disabled account takes to refuse a copied token.
-  `make test-incident` in live mode checks all three.
+  `make test-incident` in live mode checks all three. `make test-quarantine-alert`
+  checks the alert and the retry.
 - Revisit if quarantine covers more than the management VM. An account shared by
   several machines cannot be disabled without taking all of them down.

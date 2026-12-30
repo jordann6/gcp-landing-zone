@@ -141,6 +141,10 @@ build-incident: ## Build and push the handler image, write incident/image.auto.t
 test-incident: ## Publish a sample finding and alerts to the topics; prove the handler's decision and (live mode) the quarantine
 	scripts/test-incident.sh
 
+.PHONY: test-quarantine-alert
+test-quarantine-alert: ## Break the quarantine on purpose: it reports PARTIAL, the alert opens, the retry recovers (live mode)
+	scripts/test-quarantine-alert.sh
+
 .PHONY: test-handler
 test-handler: ## Unit tests for the incident handler (stubbed APIs, no credentials)
 	python3 -m unittest tests.test_incident_handler tests.test_handler_remediation tests.test_quarantine

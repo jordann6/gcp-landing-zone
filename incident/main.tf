@@ -29,14 +29,23 @@
 locals {
   gov = data.terraform_remote_state.governance.outputs
   net = data.terraform_remote_state.network.outputs
-  wl  = data.terraform_remote_state.workload.outputs
 
   logging_project = local.gov.logging_project_id
   logging_number  = local.gov.logging_project_number
   app             = local.gov.app_projects["app-${var.env}"]
   app_project     = local.app.project_id
   tag_value       = local.net.quarantine_tags[local.app.host]
-  deploy          = var.image != ""
+
+  # image.auto.tfvars outlives a teardown, and the next session has a new logging
+  # project. An image from anywhere but this repository counts as not built yet.
+  repository = "${var.region}-docker.pkg.dev/${local.logging_project}/${google_artifact_registry_repository.incident.repository_id}"
+  deploy     = startswith(var.image, "${local.repository}/")
+
+  # Empty while workload/ is not deployed: the handler then skips the GKE, Cloud
+  # SQL and web runbooks. Quarantine does not need any of it.
+  gke_cluster  = try(data.terraform_remote_state.workload.outputs.cluster.name, "")
+  gke_location = try(data.terraform_remote_state.workload.outputs.cluster.location, "")
+  sql_instance = try(data.terraform_remote_state.workload.outputs.sql.primary, "")
 
   # The identity quarantine may disable. Empty while compute/ is not deployed, and
   # the grant goes when the account does, so re-apply this root after compute/.
@@ -293,6 +302,13 @@ resource "google_pubsub_topic" "ops_alerts" {
 
 # ---- the service --------------------------------------------------------------
 
+check "image_is_from_this_repository" {
+  assert {
+    condition     = var.image == "" || local.deploy
+    error_message = "The image is not from this session's repository, so no service is deployed. Run make build-incident, then make deploy-incident."
+  }
+}
+
 resource "google_cloud_run_v2_service" "incident" {
   count = local.deploy ? 1 : 0
 
@@ -348,11 +364,11 @@ resource "google_cloud_run_v2_service" "incident" {
       }
       env {
         name  = "GKE_CLUSTER"
-        value = local.wl.cluster.name
+        value = local.gke_cluster
       }
       env {
         name  = "GKE_LOCATION"
-        value = local.wl.cluster.location
+        value = local.gke_location
       }
       env {
         name  = "GKE_NODE_POOL"
@@ -372,7 +388,7 @@ resource "google_cloud_run_v2_service" "incident" {
       }
       env {
         name  = "SQL_INSTANCE"
-        value = local.wl.sql.primary
+        value = local.sql_instance
       }
       env {
         name  = "REMEDIATE_PROJECTS"
