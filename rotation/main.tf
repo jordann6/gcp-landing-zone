@@ -32,7 +32,17 @@ locals {
   number  = local.app.number
   vpc     = local.net.vpcs[local.wl.vpc_key]
   secret  = local.wl.db_secret
-  deploy  = var.image != ""
+
+  # image.auto.tfvars outlives a teardown, and the next session has a new app
+  # project. An image from anywhere but this repository counts as not built yet.
+  deploy = startswith(var.image, "${local.wl.apps_repository}/")
+}
+
+check "image_is_from_this_repository" {
+  assert {
+    condition     = var.image == "" || local.deploy
+    error_message = "The image is not from this session's repository, so no service is deployed. Run make build-rotator, then make deploy-rotation."
+  }
 }
 
 # ---- identities ---------------------------------------------------------------

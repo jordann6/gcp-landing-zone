@@ -17,7 +17,6 @@ actions:
   web_heal: { level: auto, gap_minutes: 10, max_per_hour: 3 }
   gke_resize: { level: approve, gap_minutes: 30 }
   sql_failover: { level: approve, gap_minutes: 60 }
-  # Not built yet. The rule comes first, so the action can never ship without one.
   release_rollback: { level: approve, gap_minutes: 30 }
 
   quarantine: { level: auto, security: true }

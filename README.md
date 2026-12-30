@@ -127,7 +127,9 @@ alert and recovered. The longer waits added afterwards have local tests only.
 Also 2026-12-30: each handler action has a level and a cooldown. The web
 self-heal runs alone up to three times an hour, a node pool resize or Cloud SQL
 failover waits for `make approve ID=...`, and security actions stay automatic
-([ADR-0012](docs/adr/0012-action-levels-and-approvals.md)). Local tests only.
+([ADR-0012](docs/adr/0012-action-levels-and-approvals.md)). A failing orders-api
+release opens an incident, and the handler asks to move traffic back to the last
+healthy release ([ADR-0013](docs/adr/0013-release-rollback.md)). Local tests only.
 
 Added 2026-12-29: incident triage, a second Cloud Run service in `incident/`
 that groups related ops alerts into one incident and lists recent changes as
@@ -297,6 +299,7 @@ make test-edge            # Cloud Armor in front of private GKE
 make test-self-heal       # edge scaled to zero, uptime alert, handler heals it
 make test-remediation     # open firewall rule and standing editor, both reverted
 make test-slo             # 50% fault on orders-api opens the fast-burn page
+make test-rollback        # bad orders-api release: one incident, approved rollback, recovery
 make finops-report        # cost views, label coverage, anomalies, idle resources
 ```
 

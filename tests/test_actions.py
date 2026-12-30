@@ -24,9 +24,11 @@ import store
 handler = base.handler
 ROOT = Path(__file__).resolve().parent.parent
 NODE, SQL, EDGE = "lz-ops-gke-node-not-ready", "lz-ops-sql-instance-down", "lz-ops-edge-uptime"
+ORDERS = "lz-ops-orders-api-errors"
 CFG = dict(
     base.CFG, dry_run=False, sql_live=True, web_namespace="app", web_deployment="web", web_min_replicas=2,
     remediate_projects=[], actions_project="log", actions_database="incident-actions",
+    release_service="orders-api", release_location="us-central1",
 )  # fmt: skip
 T0 = 1_800_000_000
 
@@ -35,6 +37,12 @@ class Cloud:
     def __init__(self):
         self.nodes, self.zones, self.replicas, self.writes, self.fail = 1, ["a", "b"], 0, [], set()
         self.lock = threading.Lock()
+        # release: [created, ready, requests, errors]
+        self.releases = {"r1": [T0 - 90000, True, 5000, 0], "r2": [T0 - 9000, True, 900, 1], "r3": [T0 - 300, True, 400, 200]}
+        self.traffic = [{"type": "TRAFFIC_TARGET_ALLOCATION_TYPE_LATEST", "percent": 100}]
+        # The last 10 minutes, [requests, errors], and requests just before r3.
+        self.recent, self.before = {"r3": [400, 200]}, {"r2": 300}
+        self.rolling, self.queries, self.patches = False, [], []
 
     def __call__(self, method, url, **kw):
         what = url.split("?")[0].rsplit("/", 1)[-1].split(":")[-1]
@@ -49,6 +57,30 @@ class Cloud:
                 self.zones.reverse()
             elif what == "pool-default":
                 return {"initialNodeCount": 1, "instanceGroupUrls": ["https://x/ig"]}
+            elif what == "orders-api":
+                if method == "PATCH":
+                    self.patches.append(kw)
+                    self.traffic = kw["json"]["traffic"]
+                    return {"name": "operations/1"}
+                newest = max(self.releases, key=lambda n: self.releases[n][0])
+                base_ = "projects/p/locations/l/services/orders-api/revisions/"
+                status = [{**t, "revision": base_ + t.get("revision", newest)} for t in self.traffic]
+                return {"etag": "e1", "reconciling": self.rolling, "latestReadyRevision": base_ + newest, "traffic": self.traffic, "trafficStatuses": status}
+            elif what == "revisions":
+                rows = [{"name": "x/revisions/" + n, "createTime": actions.iso(c), "conditions": [{"type": "Ready", "state": "CONDITION_SUCCEEDED" if ok else "CONDITION_FAILED"}]} for n, (c, ok, _, _) in self.releases.items()]
+                page = int(kw["params"].get("pageToken", 0))  # one release a page
+                return {"revisions": rows[page : page + 1], **({"nextPageToken": str(page + 1)} if page + 1 < len(rows) else {})}
+            elif what == "timeSeries":
+                self.queries.append(kw["params"])
+                q = kw["params"]
+                if q["interval.endTime"] != actions.iso(handler.time.time()):
+                    seen = {n: [v, 0] for n, v in self.before.items()}
+                elif int(q["aggregation.alignmentPeriod"][:-1]) <= 600:
+                    seen = self.recent
+                else:
+                    seen = {n: r[2:] for n, r in self.releases.items()}
+                rows = [(n, c, v) for n, (total, bad) in seen.items() for c, v in (("2xx", total - bad), ("5xx", bad)) if v]
+                return {"timeSeries": [{"resource": {"labels": {"revision_name": n}}, "metric": {"labels": {"response_code_class": c}}, "points": [{"value": {"int64Value": str(v)}}]} for n, c, v in rows]}
             elif what == "ig":
                 return {"targetSize": self.nodes}
             elif what == "pg-prod-ab":
@@ -89,6 +121,15 @@ class Base(unittest.TestCase):
     def alert(self, policy, incident, state="open", cfg=CFG, **extra):
         try:
             return handler.ops(cfg, {"incident": {"policy_name": policy, "incident_id": incident, "state": state, "resource": {"labels": {}}, **extra}})
+        except handler.Skip as s:
+            return {"decision": "skip", "why": str(s)}
+
+    def message(self, policy, incident, state, sent):
+        """Through decode(), with a publish time."""
+        inc = {"policy_name": policy, "incident_id": incident, "state": state, "started_at": T0}
+        data = base64.b64encode(json.dumps({"incident": inc}).encode()).decode()
+        try:
+            return handler.ops(CFG, handler.decode({"message": {"data": data, "publishTime": actions.iso(sent)[:-1] + ".123456789Z"}}))
         except handler.Skip as s:
             return {"decision": "skip", "why": str(s)}
 
@@ -141,7 +182,7 @@ class Rules(Base):
             actions.load, handler.RULES = saved, rules
         self.assertEqual(self.cloud.writes, [])
         self.assertEqual(len(self.events("action_blocked")), 1)
-        self.assertEqual(len(self.events("suggest")), 3)
+        self.assertEqual(len(self.events("suggest")), 4)
 
     def test_the_image_carries_the_file(self):
         self.assertRegex((ROOT / "incident/app/Dockerfile").read_text(), r"COPY .*actions\.yaml")
@@ -320,6 +361,180 @@ class Approval(Base):
         self.assertEqual(self.ok("gke-00000002")["decision"], "ran")
 
 
+class Rollback(Base):
+    def test_goes_back_to_the_last_healthy_release_after_a_yes(self):
+        rid = self.alert(ORDERS, "a", started_at=T0)["request"]
+        self.assertEqual(self.events("approval_needed")[0]["what"], "send orders-api traffic from r3 back to r2")
+        self.assertEqual(self.cloud.writes, [])
+        self.assertRegex(rid, "^release-")
+        self.assertEqual(self.ok(rid)["decision"], "ran")
+        (sent,) = self.cloud.patches
+        self.assertEqual(sent["params"], {"updateMask": "traffic"})
+        self.assertEqual(sent["json"], {"etag": "e1", "traffic": [{"type": "TRAFFIC_TARGET_ALLOCATION_TYPE_REVISION", "revision": "r2", "percent": 100}]})
+        self.assertIn("make resume-orders", self.read(f"requests/{rid}")["result"])
+        self.assertEqual(self.alert(ORDERS, "a", started_at=T0)["decision"], "skip")
+        self.assertEqual(self.events("action_blocked"), [])
+
+    def test_tagged_urls_are_kept_without_traffic(self):
+        self.cloud.traffic.append({"type": "TRAFFIC_TARGET_ALLOCATION_TYPE_REVISION", "revision": "r1", "tag": "old"})
+        self.ok(self.alert(ORDERS, "a")["request"])
+        self.assertEqual([(t["revision"], t["percent"]) for t in self.cloud.traffic], [("r2", 100), ("r1", 0)])
+
+    def test_skips_a_release_that_was_bad_quiet_or_not_ready(self):
+        for bad in ([T0 - 9000, True, 900, 100], [T0 - 9000, True, 99, 0], [T0 - 9000, False, 900, 0]):
+            self.cloud.releases["r2"] = bad
+            plan = handler.release_rollback({**CFG, "alert_opened": T0}, {})
+            self.assertEqual(plan.result["to"], "r1", bad)
+
+    def refused(self, reason, **extra):
+        self.logs.clear()
+        self.assertIn(reason, self.alert(ORDERS, reason, **{"started_at": T0, **extra})["why"])
+        (e,) = self.events("action_blocked")
+        self.assertEqual((e["action"], e["reason"]), ("release_rollback", e["reason"].strip()))
+        self.assertIn(reason, e["reason"])
+        self.assertEqual(self.cloud.writes, [])
+
+    def test_says_why_when_it_cannot_help(self):
+        self.refused("after the alert opened", started_at=T0 - 301)
+        self.cloud.releases["r3"][0] = T0 - 3601
+        self.refused("not recent")
+        self.cloud.releases["r3"][0] = T0 - 300
+        self.cloud.traffic = [{"revision": "r3", "percent": 90}, {"revision": "r2", "percent": 10}]
+        self.refused("split")
+        self.cloud.traffic = [{"type": "TRAFFIC_TARGET_ALLOCATION_TYPE_LATEST", "percent": 100}]
+        self.cloud.releases = {"r3": self.cloud.releases["r3"]}
+        self.refused("no earlier release")
+
+    def test_a_fix_shipped_before_the_alert_opened_is_not_rolled_back(self):
+        self.cloud.releases["r4"] = [T0 - 60, True, 300, 0]
+        self.cloud.recent["r4"] = [300, 0]
+        self.refused("not the one failing")
+
+    def test_a_rollback_someone_did_by_hand_voids_the_request(self):
+        self.cloud.releases["r2"][0] = T0 - 1800
+        rid = self.alert(ORDERS, "a", started_at=T0)["request"]
+        self.cloud.traffic = [{"revision": "r2", "percent": 100}]
+        self.cloud.recent["r2"] = [300, 0]
+        self.assertIn("not the one failing", self.ok(rid)["why"])
+        self.assertEqual((len(self.events("approval_needed")), self.cloud.writes), (1, []))
+
+    def test_too_little_traffic_waits_then_says_so(self):
+        self.cloud.recent = {"r3": [19, 19]}
+        with self.assertRaisesRegex(RuntimeError, "too new to judge"):
+            self.alert(ORDERS, "a")
+        self.cloud.releases["r3"][0] = T0 - 601
+        self.refused("too little traffic")
+
+    def test_prefers_what_served_last_over_a_newer_abandoned_release(self):
+        self.cloud.before = {"r1": 300}
+        self.assertEqual(handler.release_rollback({**CFG, "alert_opened": T0}, {}).result["to"], "r1")
+        self.cloud.before = {}
+        self.assertEqual(handler.release_rollback({**CFG, "alert_opened": T0}, {}).result["to"], "r2")
+
+    def test_the_request_shows_the_evidence(self):
+        self.alert(ORDERS, "a")
+        self.assertIn("r3 failed 200 of 400 requests in the last 10 minutes; r2 failed 1 of 900", self.events("approval_needed")[0]["reason"])
+
+    def test_a_missing_permission_reaches_a_person_and_stops(self):
+        self.cloud.fail = {"orders-api"}
+        for at, told in ((60, 0), (400, 1), (1700, 2)):
+            self.now = T0 + at
+            with self.assertRaises(RuntimeError):
+                self.alert(ORDERS, "a", started_at=T0)
+            self.assertEqual(len(self.events("action_blocked")), told)
+        self.now = T0 + 1801
+        self.assertIn("too old", self.alert(ORDERS, "a", started_at=T0)["why"])
+
+    def test_no_fix_is_reported_even_with_the_database_down(self):
+        def down(*a, **k):
+            raise RuntimeError("firestore -> 503")
+
+        self.cloud.recent = {"r3": [400, 0]}
+        self.db = down
+        self.assertIn("not the one failing", self.alert(ORDERS, "a")["why"])
+        self.assertEqual(len(self.events("action_blocked")), 1)
+
+    def test_second_bad_release_inside_the_gap_reaches_a_person(self):
+        self.ok(self.alert(ORDERS, "a", started_at=T0)["request"])
+        self.now += 600
+        self.cloud.releases["r4"] = [self.now - 300, True, 0, 0]
+        self.cloud.recent["r4"] = [300, 300]
+        self.cloud.traffic = [{"revision": "r4", "percent": 100}]
+        self.assertIn("too recently", self.alert(ORDERS, "b", started_at=self.now)["why"])
+        self.assertEqual(self.events("action_blocked")[0]["reason"], "it ran too recently, so nobody was asked")
+
+    def test_dry_run_raises_no_alert(self):
+        self.cloud.releases = {"r3": self.cloud.releases["r3"]}
+        self.alert(ORDERS, "a", cfg=dict(CFG, dry_run=True))
+        self.assertEqual(self.events("action_blocked"), [])
+
+    def test_a_rollout_in_progress_is_retried(self):
+        self.cloud.rolling = True
+        with self.assertRaisesRegex(RuntimeError, "still rolling out"):
+            self.alert(ORDERS, "a")
+
+    def test_a_fix_shipped_while_waiting_is_not_rolled_back(self):
+        rid = self.alert(ORDERS, "a", started_at=T0)["request"]
+        self.now += 600
+        self.cloud.releases["r4"] = [T0 + 500, True, 300, 0]
+        self.assertIn("newer release", self.ok(rid)["why"])
+        self.assertEqual((self.read(f"requests/{rid}")["state"], self.cloud.writes), ("void", []))
+
+    def test_a_slow_yes_still_counts_age_from_the_alert(self):
+        self.cloud.releases["r3"][0] = T0 - 3500
+        rid = self.alert(ORDERS, "a", started_at=T0)["request"]
+        self.now += 1700
+        self.assertEqual(self.ok(rid)["decision"], "ran")
+
+    def test_metrics_query_covers_the_day_before_the_release(self):
+        handler.release_rollback({**CFG, "alert_opened": T0}, {})
+        self.assertEqual(len(self.cloud.queries), 3)
+        q = self.cloud.queries[1]
+        self.assertEqual((q["interval.startTime"], q["interval.endTime"]), (actions.iso(T0 - 300 - 86400), actions.iso(T0)))
+        self.assertEqual(q["aggregation.alignmentPeriod"], f"{86400 + 300}s")
+        self.assertIn('service_name="orders-api"', q["filter"])
+
+    def test_terraform_names_match(self):
+        self.assertIn('display_name = "lz-ops-orders-api-errors"', (ROOT / "observability/orders.tf").read_text())
+        self.assertRegex((ROOT / "incident/main.tf").read_text(), r'RELEASE_SERVICE"\s+value = "orders-api"')
+        self.assertRegex((ROOT / "slo/main.tf").read_text(), r'service += "orders-api"')
+
+
+class Reopened(Base):
+    """Monitoring can reopen an alert under its old id."""
+
+    def test_reopened_alert_is_asked_about_again(self):
+        first = self.message(ORDERS, "a", "open", T0)["request"]
+        self.message(ORDERS, "a", "closed", T0 + 60)
+        self.assertEqual(self.read(f"requests/{first}")["state"], "void")
+        self.now += 90
+        self.assertNotEqual(self.message(ORDERS, "a", "open", T0 + 90)["request"], first)
+
+    def test_late_copies_change_nothing(self):
+        self.message(ORDERS, "a", "closed", T0 + 60)
+        self.assertIn("already closed", self.message(ORDERS, "a", "open", T0)["why"])
+        rid = self.message(ORDERS, "a", "open", T0 + 90)["request"]
+        self.message(ORDERS, "a", "closed", T0 + 60)
+        self.assertEqual(self.read(f"requests/{rid}")["state"], "pending")
+        self.message(ORDERS, "a", "closed", T0 + 120)
+        self.assertEqual(self.read(f"requests/{rid}")["state"], "void")
+
+    def test_a_run_before_the_reopening_still_counts_for_the_gap(self):
+        self.assertEqual(self.message(EDGE, "a", "open", T0)["decision"], "ran")
+        self.message(EDGE, "a", "closed", T0 + 60)
+        self.now += 90
+        self.assertIn("too recently", self.message(EDGE, "a", "open", T0 + 90)["why"])
+        self.now += 600
+        self.assertEqual(self.message(EDGE, "a", "open", T0 + 690)["decision"], "ran")
+
+    def test_no_fix_is_reported_again(self):
+        self.cloud.recent = {"r3": [400, 0]}
+        self.message(ORDERS, "a", "open", T0)
+        self.message(ORDERS, "a", "closed", T0 + 60)
+        self.message(ORDERS, "a", "open", T0 + 90)
+        self.assertEqual(len(self.events("action_blocked")), 2)
+
+
 class Asking(Base):
     """A request must not strand the alert behind it."""
 
@@ -471,7 +686,7 @@ class Safety(Base):
         for p in handler.OPS_ACTIONS:
             with self.assertRaises(RuntimeError):
                 self.alert(p, p)
-        self.assertEqual((self.cloud.writes, len(self.events("action_blocked"))), ([], 3))
+        self.assertEqual((self.cloud.writes, len(self.events("action_blocked"))), ([], 4))
 
     def test_security_actions_never_use_the_database(self):
         src = (ROOT / "incident/app/handler.py").read_text()

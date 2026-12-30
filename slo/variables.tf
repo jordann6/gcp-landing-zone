@@ -44,3 +44,9 @@ variable "slo_window_days" {
   type    = number
   default = 28
 }
+
+variable "enable_rollback" {
+  description = "Let the incident handler (sa-incident in the logging project) move orders-api traffic back to an earlier release, after a person approves. Turn on only while incident/ is deployed: IAM rejects an account that does not exist."
+  type        = bool
+  default     = false
+}

@@ -13,7 +13,8 @@ Two routes on one private Cloud Run service:
              a notification. Reads version metadata only, never a value.
   POST /ops  a Cloud Monitoring incident. Maps one policy to one action: GKE
              node-not-ready resizes the node pool by one (bounded), Cloud SQL
-             primary down fails the instance over. actions.yaml says which of
+             primary down fails the instance over, a failing orders-api release
+             is rolled back. actions.yaml says which of
              them run alone, which wait for a person, and how often (actions.py).
   POST /approve  {"id": ...}, sent by make approve. Says only "go and look": the
              approval is a record that person wrote in the actions database. The
@@ -73,11 +74,25 @@ OPS_ACTIONS = {
     "lz-ops-gke-node-not-ready": "gke_resize",
     "lz-ops-sql-instance-down": "sql_failover",
     "lz-ops-edge-uptime": "web_heal",
+    "lz-ops-orders-api-errors": "release_rollback",
 }
+
+# A rollback is offered only for a release this new when the alert opened, that is
+# failing now: over this share of server errors, on enough requests, in this time.
+RELEASE_MAX_AGE = 3600
+FAILING_SECONDS = 600
+FAILING_REQUESTS = 20
+FAILING_ERRORS = 0.05
+# And only to one that served this many requests in the day before, with this
+# share of answers other than 2xx, which is how the SLO counts.
+HEALTHY_REQUESTS = 100
+HEALTHY_ERRORS = 0.01
 
 # An alert older than this no longer describes the present. It can arrive late,
 # because Pub/Sub retries for a day.
 MAX_ALERT_AGE = 1800
+# How long failed reads are retried before a person hears about it.
+PATIENCE = 300
 
 PRIMITIVE_ROLES = ("roles/owner", "roles/editor")
 HUMAN_PREFIXES = ("user:", "group:", "domain:")
@@ -91,6 +106,11 @@ INSTANCE_RE = re.compile(
 
 class Skip(Exception):
     """Message is valid but not actionable. Acknowledge it."""
+
+
+class NoFix(Skip):
+    """The problem is real and this action cannot help. A person is told. The
+    text goes into an email label, so it is fixed (see blocked)."""
 
 
 def config():
@@ -117,6 +137,8 @@ def config():
         "web_namespace": os.environ.get("WEB_NAMESPACE", "app"),
         "web_deployment": os.environ.get("WEB_DEPLOYMENT", "web"),
         "web_min_replicas": int(os.environ.get("WEB_MIN_REPLICAS", "2")),
+        "release_service": os.environ.get("RELEASE_SERVICE", ""),
+        "release_location": os.environ.get("RELEASE_LOCATION", ""),
         "actions_project": os.environ.get("ACTIONS_PROJECT", ""),
         "actions_database": os.environ.get("ACTIONS_DATABASE", ""),
     }
@@ -159,6 +181,10 @@ def decode(envelope):
         raise Skip(f"unparseable push envelope: {e}")
     if not isinstance(payload, dict):
         raise Skip("message is not a JSON object")
+    # When it was sent. It can arrive much later, and out of order.
+    payload.pop("_published", None)
+    with contextlib.suppress(KeyError, ValueError, TypeError, AttributeError):
+        payload["_published"] = when(msg["publishTime"])
     return payload
 
 
@@ -463,10 +489,11 @@ def quarantine(cfg, finding):
 class Plan:
     """One change, decided from the live state and not made yet. `what` is what
     a person approves, so it names everything that would make the change wrong
-    if it moved in the meantime."""
+    if it moved in the meantime. `why` is the evidence and `note` is what they
+    must know afterwards."""
 
-    def __init__(self, what, run, **result):
-        self.what, self.run, self.result = what, run, result
+    def __init__(self, what, run, note="", why="", **result):
+        self.what, self.run, self.note, self.why, self.result = what, run, note, why, result
 
 
 def gke_resize(cfg, labels):
@@ -560,6 +587,112 @@ def web_heal(cfg, labels):
         what,
         lambda: kube(cfg, "PATCH", path, data=json.dumps(patch), headers={"Content-Type": "application/merge-patch+json"}),
         did=what,
+    )
+
+
+# ---- roll back a release -------------------------------------------------------
+
+
+def when(text):
+    return datetime.datetime.fromisoformat(text.replace("Z", "+00:00")).timestamp()
+
+
+def pages(url, key, params):
+    out, token = [], None
+    while True:
+        page = call("GET", url, params={**params, **({"pageToken": token} if token else {})})
+        out += page.get(key, [])
+        token = page.get("nextPageToken")
+        if not token:
+            return out
+
+
+def served(cfg, start, end):
+    """{revision: [requests, 5xx answers, answers other than 2xx]} between two times."""
+    series = pages(
+        f"https://monitoring.googleapis.com/v3/projects/{cfg['app_project']}/timeSeries",
+        "timeSeries",
+        {
+            "filter": 'metric.type="run.googleapis.com/request_count" AND resource.type="cloud_run_revision"'
+            f' AND resource.labels.service_name="{cfg["release_service"]}"',
+            "interval.startTime": actions.iso(start),
+            "interval.endTime": actions.iso(end),
+            "aggregation.alignmentPeriod": f"{int(end) - int(start)}s",
+            "aggregation.perSeriesAligner": "ALIGN_SUM",
+            "aggregation.crossSeriesReducer": "REDUCE_SUM",
+            "aggregation.groupByFields": ["resource.labels.revision_name", "metric.labels.response_code_class"],
+        },
+    )
+    out = {}
+    for s in series:
+        n = sum(int(p["value"].get("int64Value", 0)) for p in s.get("points", []))
+        row = out.setdefault(s["resource"]["labels"]["revision_name"], [0, 0, 0])
+        row[0] += n
+        kind = s["metric"]["labels"]["response_code_class"]
+        row[1] += n if kind == "5xx" else 0
+        row[2] += n if kind != "2xx" else 0
+    return out
+
+
+def release_rollback(cfg, labels):
+    """Send all traffic back to the last release that worked. Moves traffic only:
+    it never builds or deploys anything."""
+    service = cfg["release_service"]
+    url = f"https://run.googleapis.com/v2/projects/{cfg['app_project']}/locations/{cfg['release_location']}/services/{service}"
+    cur = call("GET", url)
+    if cur.get("reconciling"):
+        raise RuntimeError(f"{service} is still rolling out; retrying")
+    live = [t for t in cur.get("trafficStatuses", []) if t.get("percent")]
+    if len(live) != 1:
+        raise NoFix("traffic is split between releases")
+    bad = (live[0].get("revision") or cur["latestReadyRevision"]).rsplit("/", 1)[-1]
+
+    releases = {r["name"].rsplit("/", 1)[-1]: r for r in pages(f"{url}/revisions", "revisions", {"pageSize": 100})}
+    if bad not in releases:
+        raise RuntimeError(f"release {bad} is not in the list; retrying")
+    since, opened = when(releases[bad]["createTime"]), cfg.get("alert_opened") or time.time()
+    if since > opened:
+        raise NoFix("a newer release went out after the alert opened")
+    if opened - since > RELEASE_MAX_AGE:
+        raise NoFix("the current release is not recent, so it is probably not the cause")
+
+    # The alert opens minutes late and counts every release together. The one
+    # serving now may already be the fix, so its own errors have to say otherwise.
+    now = time.time()
+    total, errors, _ = served(cfg, max(since, now - FAILING_SECONDS), now).get(bad, (0, 0, 0))
+    if total < FAILING_REQUESTS:
+        if now - since < FAILING_SECONDS:
+            raise RuntimeError(f"{bad} is too new to judge ({total} requests seen); retrying")
+        raise NoFix("the current release has too little traffic to judge")
+    if errors / total <= FAILING_ERRORS:
+        raise NoFix("the current release is not the one failing")
+    why = f"{bad} failed {errors} of {total} requests in the last {FAILING_SECONDS // 60} minutes"
+
+    # First choice is what carried the traffic just before. The newest earlier
+    # release may be one that people already moved away from.
+    day, before = served(cfg, since - 86400, now), served(cfg, since - FAILING_SECONDS, since)
+    earlier = sorted(
+        (n for n, r in releases.items() if when(r["createTime"]) < since),
+        key=lambda n: (before.get(n, (0,))[0], when(releases[n]["createTime"])),
+        reverse=True,
+    )
+    for good in earlier:
+        ready = any(c.get("type") == "Ready" and c.get("state") == "CONDITION_SUCCEEDED" for c in releases[good].get("conditions", []))
+        total, _, not_ok = day.get(good, (0, 0, 0))
+        if ready and total >= HEALTHY_REQUESTS and not_ok / total <= HEALTHY_ERRORS:
+            break
+    else:
+        raise NoFix("no earlier release is known to be healthy")
+
+    # Tagged URLs are kept. The etag makes a deploy in between fail this call.
+    tags = [{**t, "percent": 0} for t in cur.get("traffic", []) if t.get("tag")]
+    traffic = [{"type": "TRAFFIC_TARGET_ALLOCATION_TYPE_REVISION", "revision": good, "percent": 100}, *tags]
+    return Plan(
+        f"send {service} traffic from {bad} back to {good}",
+        lambda: call("PATCH", url, params={"updateMask": "traffic"}, json={"traffic": traffic, "etag": cur["etag"]}),
+        why=f"{why}; {good} failed {not_ok} of {total} in the last day",
+        note=f"New {service} releases get no traffic until make resume-orders",
+        **{"from": bad, "to": good},
     )
 
 
@@ -669,7 +802,9 @@ def budget(cfg, payload):
     return {"action": "budget", "crossed": crossed, **record}
 
 
-PLANS = {"gke_resize": gke_resize, "sql_failover": sql_failover, "web_heal": web_heal}
+PLANS = {"gke_resize": gke_resize, "sql_failover": sql_failover, "web_heal": web_heal, "release_rollback": release_rollback}
+# The setting that is empty while the action's target is not deployed.
+NEEDS = {"gke_resize": "gke_cluster", "sql_failover": "sql_instance", "web_heal": "gke_cluster", "release_rollback": "release_service"}
 
 
 def load_rules():
@@ -715,18 +850,39 @@ def ops(cfg, payload):
     action, state = OPS_ACTIONS.get(policy), inc.get("state")
     if not action:
         raise Skip(f"no remediation mapped to policy {policy!r}")
-    needs = "sql_instance" if action == "sql_failover" else "gke_cluster"
-    if not cfg[needs]:
-        raise Skip(f"{action}: workload/ is not deployed, so there is nothing to act on")
+    if not cfg.get(NEEDS[action]):
+        raise Skip(f"{action}: its target is not deployed, so there is nothing to act on")
     level, dry, limited = level_of(action), is_dry(cfg, action), bool(cfg.get("actions_database"))
+    sent = payload.get("_published") or time.time()
 
     if state == "closed" and incident and limited and not dry:
-        cancelled = gate(cfg).close(incident)
+        cancelled = gate(cfg).close(incident, sent)
         raise Skip("incident closed" + (f"; request {cancelled} cancelled" if cancelled else "; nothing was waiting on it"))
     if state != "open":
         raise Skip(f"incident state {state!r}; only open incidents act")
 
-    plan = PLANS[action](cfg, (inc.get("resource") or {}).get("labels") or {})
+    opened = inc.get("started_at")
+    opened = int(opened) if isinstance(opened, (int, float)) else int(sent)
+    age, live = time.time() - opened, not dry and level != "suggest"
+    if live and age > MAX_ALERT_AGE:
+        blocked(action, "the alert was too old to act on", f"{int(age)}s", incident)
+        raise Skip("alert too old to act on")
+    try:
+        plan = PLANS[action]({**cfg, "alert_opened": opened}, (inc.get("resource") or {}).get("labels") or {})
+    except NoFix as e:
+        # A repeat delivery after the fix ran would otherwise raise a false alarm.
+        try:
+            repeat = live and limited and incident and gate(cfg).seen(incident, sent)
+        except RETRYABLE:
+            repeat = False  # told twice is better than not told
+        if live and not repeat:
+            blocked(action, str(e), incident=incident)
+        raise
+    except RETRYABLE as e:
+        # One failed read is normal. Say so once retries have not helped.
+        if live and age > PATIENCE:
+            blocked(action, "the live state could not be read, still retrying", e, incident)
+        raise
     out = {"action": action, "level": level, **plan.result, "dry_run": dry, "incident_id": incident}
     if dry:
         step({"dry_run": True}, plan.what, plan.run)
@@ -737,22 +893,20 @@ def ops(cfg, payload):
 
     if not incident:
         raise Skip("no incident id, so a repeat delivery could not be told apart")
-    opened = inc.get("started_at")
-    if isinstance(opened, (int, float)) and time.time() - opened > MAX_ALERT_AGE:
-        blocked(action, "the alert was too old to act on", f"{int(time.time() - opened)}s", incident)
-        raise Skip("alert too old to act on")
     if not limited:
         blocked(action, "no actions database is configured", incident=incident)
         raise Skip("no actions database, so no limits could be enforced")
 
     try:
-        got = gate(cfg).decide(action, incident, plan.what, new_id(action))
+        got = gate(cfg).decide(action, incident, plan.what, new_id(action), opened, plan.why, sent)
     except RETRYABLE as e:
         blocked(action, "the actions database did not answer", e, incident)
         raise
     if got["decision"] == "wait":
         ask(cfg, got["request"], incident)
         return {**out, "decision": "waiting", "request": got["request"]["id"]}
+    if got["decision"] == "cooldown" and level == "approve":
+        blocked(action, "it ran too recently, so nobody was asked", f"{got['seconds']}s left", incident)
     if got["decision"] != "run":
         why = {"closed": "the alert already closed", "duplicate": "already handled this alert"}
         raise Skip(why.get(got["decision"]) or f"{action} ran too recently, {got['seconds']}s left")
@@ -803,13 +957,13 @@ def approve(cfg, payload):
         if is_dry(cfg, action):
             raise actions.Refused("the handler is in dry run")
         try:
-            plan = PLANS[action](cfg, {})
+            plan = PLANS[action]({**cfg, "alert_opened": req["opened"]}, {})
         except Skip as s:
             gate(cfg).settle(rid, "void", f"nothing to do any more: {s}")
             raise actions.Refused(f"nothing to do any more: {s}") from s
         if req["state"] == "expired" or plan.what != what:
             why = "the last request expired" if req["state"] == "expired" else "things changed since the last request"
-            fresh = gate(cfg).renew(rid, plan.what, why, new_id(action))
+            fresh = gate(cfg).renew(rid, plan.what, f"{why}. {plan.why}" if plan.why else why, new_id(action))
             ask(cfg, fresh, fresh["incidents"][0])
             raise actions.Refused(f"{why}. New request: {fresh['id']}")
         gate(cfg).claim(rid)
@@ -827,7 +981,7 @@ def approve(cfg, payload):
         blocked(action, f"approved request {rid} failed", e)
         gate(cfg).settle(rid, "failed", str(e))
         return {**out, "decision": "failed"}
-    gate(cfg).settle(rid, "started", "Google accepted the change")
+    gate(cfg).settle(rid, "started", "Google accepted the change" + (f". {plan.note}" if plan.note else ""))
     return {**out, "decision": "ran"}
 
 

@@ -20,7 +20,7 @@ person operates this zone, by email and a terminal.
 | Restart or scale web | auto, then approval after 3 runs in an hour | 10 min |
 | Resize the node pool | approve | 30 min |
 | Cloud SQL failover | approve | 60 min |
-| Roll back a release (not built) | approve | 30 min |
+| Roll back a release ([ADR-0013](0013-release-rollback.md)) | approve | 30 min |
 | Quarantine, open firewall, standing owner or editor | auto, no limits | none |
 
 **Asking.** The handler plans the change from the live state, records it as a
@@ -71,8 +71,10 @@ overrides everything.
   again after the 10 minute gap.
 - "Still open" means that no close message has arrived. An approval sent within
   seconds of the alert clearing can still run.
-- An alert skipped by a cooldown is not picked up again when the gap ends. The
-  alert email still goes out.
+- An alert skipped by a cooldown is not picked up again when the gap ends. For an
+  action that needs approval, `action_blocked` says so.
+- Monitoring can reopen an alert under the same ID. The Pub/Sub publish time tells
+  a reopened alert from an old message that arrived late.
 - An alert more than 30 minutes old is not acted on, and that is reported.
 - Log-match alerts send at most 20 emails a day per policy.
 - Not proven live: the ID in the email, the name in the audit log, and the

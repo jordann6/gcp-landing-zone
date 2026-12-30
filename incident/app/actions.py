@@ -69,16 +69,22 @@ class Gate:
 
     # ---- an alert opens or closes ------------------------------------------------
 
-    def decide(self, action, incident, what, new_id):
+    def decide(self, action, incident, what, new_id, opened=0, why="", published=None):
         """What to do about one alert: {"decision": run | wait | duplicate |
-        closed | cooldown, ...}. "run" is a claim, so finish() must follow."""
+        closed | cooldown, ...}. "run" is a claim, so finish() must follow.
+        `published` is when the message was sent, not when it arrived."""
         rule, now = self.rules["actions"][action], self.now
+        sent = now if published is None else published
 
         def fn(t):
             inc_path, act_path = incident_path(incident), f"actions/{action}"
-            inc = {"id": incident, "state": "new", "closed": False, **(t.get(inc_path) or {})}
+            inc = {"id": incident, "state": "new", "closed": False, "closed_at": 0, "since": 0, **(t.get(inc_path) or {})}
             if inc["closed"]:
-                return {"decision": "closed"}
+                if sent <= inc["closed_at"]:
+                    return {"decision": "closed"}
+                # Sent after the close: Monitoring reopened it under the same id.
+                inc = {**inc, "closed": False, "state": "new", "since": now}
+            inc["open_at"] = sent
             if inc["state"] == "done":
                 return {"decision": "duplicate"}
             if inc["state"] == "acting" and inc["until"] > now:
@@ -92,7 +98,7 @@ class Gate:
                 # Nothing came of that request and the alert is back: ask again.
 
             act = self.action(t, action)
-            wait = self.gap_left(action, act["history"], {incident})
+            wait = self.gap_left(action, act["history"], {incident: inc["since"]})
             if wait > 0:
                 return {"decision": "cooldown", "seconds": wait}
 
@@ -113,14 +119,17 @@ class Gate:
                 t.set(inc_path, {**inc, "state": "waiting", "request": req["id"]})
             else:
                 reason = f"tried {len(recent)} times in the last hour" if rule["level"] == "auto" else "always needs approval"
-                req = self.ask(t, act, old, action, what, reason, {incident}, new_id)
+                reason += f". {why}" if why else ""
+                t.set(inc_path, inc)  # ask() reads it back, and must not see it closed
+                req = self.ask(t, act, old, action, what, reason, {incident}, new_id, opened)
             return {"decision": "wait", "request": req}
 
         return self.db.transact(fn)
 
-    def ask(self, t, act, old, action, what, reason, incidents, new_id):
+    def ask(self, t, act, old, action, what, reason, incidents, new_id, opened):
         """Write a new request. It takes over the alerts of the one it replaces,
-        so none of them is left waiting on an answer that cannot come."""
+        so none of them is left waiting on an answer that cannot come. `opened`
+        is when the alert opened, for a plan that depends on what came before it."""
         if old and old["state"] in ("pending", "expired", "void"):
             incidents = incidents | set(old["incidents"])
             state = "expired" if old["expires"] <= self.now else "void"
@@ -133,6 +142,7 @@ class Gate:
             "state": "pending",
             "result": "",
             "incidents": sorted(incidents),
+            "opened": opened,
             "created": self.now,
             "expires": self.now + self.rules["approval_minutes"] * 60,
             "notified": False,
@@ -153,7 +163,7 @@ class Gate:
                 return "things changed, and no alert is waiting on this request"
             if old["state"] not in ("pending", "expired") or act["pending"] != request_id:
                 return f"request is already {old['state']}: {old['result']}"
-            return self.ask(t, act, old, old["action"], what, reason, set(), new_id)
+            return self.ask(t, act, old, old["action"], what, reason, set(), new_id, old["opened"])
 
         return self.answer(fn)
 
@@ -166,9 +176,9 @@ class Gate:
         """The request, or None when it is missing or malformed."""
         if not isinstance(request_id, str) or not ID_RE.fullmatch(request_id):
             return None
-        r = {"result": "", "reason": "", "started": 0, "notified": False, **(t.get(f"requests/{request_id}") or {})}
+        r = {"result": "", "reason": "", "started": 0, "opened": 0, "notified": False, **(t.get(f"requests/{request_id}") or {})}
         text = all(isinstance(r.get(k), str) for k in ("id", "action", "what", "state", "result", "reason"))
-        times = all(type(r.get(k)) is int for k in ("expires", "started"))
+        times = all(type(r.get(k)) is int for k in ("expires", "started", "opened"))
         alerts = isinstance(r.get("incidents"), list) and all(isinstance(i, str) for i in r["incidents"])
         return r if text and times and alerts and r["id"] == request_id else None
 
@@ -185,6 +195,13 @@ class Gate:
         if isinstance(got, str):
             raise Refused(got)
         return got
+
+    def seen(self, incident, published):
+        """Was this alert already dealt with, asked about, or closed?"""
+        inc = self.db.transact(lambda t: t.get(incident_path(incident))) or {}
+        if inc.get("closed"):
+            return published <= inc.get("closed_at", 0)
+        return inc.get("state") in ("waiting", "acting", "done")
 
     def finish(self, incident, ok):
         """After "run". A failure leaves the alert open to a retry."""
@@ -204,14 +221,17 @@ class Gate:
 
         self.db.transact(fn)
 
-    def close(self, incident):
+    def close(self, incident, published=None):
         """The alert cleared. Returns the request this cancelled, if any. Also
         recorded for an unknown alert: its open message may still be on the way."""
 
         def fn(t):
             path = incident_path(incident)
-            inc = {"id": incident, "state": "new", **(t.get(path) or {})}
-            t.set(path, {**inc, "closed": True})
+            inc = {"id": incident, "state": "new", "open_at": 0, **(t.get(path) or {})}
+            sent = self.now if published is None else published
+            if sent < inc["open_at"]:
+                return None  # an old close, overtaken by the alert opening again
+            t.set(path, {**inc, "closed": True, "closed_at": sent})
             req = self.request(t, inc.get("request")) if inc["state"] == "waiting" else None
             if not req or req["state"] not in ("pending", "expired"):
                 return None
@@ -269,7 +289,7 @@ class Gate:
             act = self.action(t, req["action"])
             # Failed tries for these same alerts are why it asked. They do not
             # hold it back. A run for another alert does, and the request stays.
-            wait = self.gap_left(req["action"], act["history"], set(req["incidents"]))
+            wait = self.gap_left(req["action"], act["history"], {i: (t.get(incident_path(i)) or {}).get("since", 0) for i in req["incidents"]})
             if wait > 0:
                 return f"{req['action']} ran too recently. Approve again in {wait}s"
             t.set(f"requests/{request_id}", {**req, "state": "running", "started": self.now})
@@ -295,8 +315,9 @@ class Gate:
 
     def gap_left(self, action, history, own):
         """Seconds until the action may run. Tries for the alerts in `own` are
-        skipped: a retry is not a second run. They still count per hour."""
-        last = max((h["at"] for h in history if h["incident"] not in own), default=0)
+        skipped: a retry is not a second run. They still count per hour. `own`
+        maps each alert to when it last reopened, as a run before that does count."""
+        last = max((h["at"] for h in history if h["incident"] not in own or h["at"] < own[h["incident"]]), default=0)
         return max(0, last + self.rules["actions"][action]["gap_minutes"] * 60 - self.now)
 
     def add(self, act, incident):

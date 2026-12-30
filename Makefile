@@ -212,6 +212,14 @@ build-orders: ## Build and push orders-api, write slo/image.auto.tfvars (needs d
 test-slo: ## Steady load, then a 50% fault: the fast-burn page opens; fault removed, the page closes
 	scripts/test-slo.sh
 
+.PHONY: test-rollback
+test-rollback: ## Ship a bad orders-api release: one incident, the release as top suspect, an approved rollback, recovery
+	scripts/test-rollback.sh
+
+.PHONY: resume-orders
+resume-orders: ## After a rollback, send orders-api traffic to its latest release again
+	scripts/resume-orders.sh
+
 .PHONY: test-remediation
 test-remediation: ## Open a 0.0.0.0/0 firewall rule and a standing human editor; prove the handler reverts both (live mode)
 	scripts/test-remediation.sh

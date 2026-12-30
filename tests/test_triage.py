@@ -454,7 +454,7 @@ class Map(unittest.TestCase):
     def test_every_alert_policy_in_terraform_is_mapped(self):
         obs = (ROOT / "observability/alerts.tf").read_text()
         names = {"lz-ops-" + n for n in re.findall(r'^      "([a-z-]+)" = \{', obs, re.M)}
-        names |= {"lz-ops-mgmt-vm-down", "lz-ops-edge-uptime"}
+        names |= {"lz-ops-mgmt-vm-down", "lz-ops-edge-uptime", "lz-ops-orders-api-errors"}
         names |= {"lz-slo-orders-api-" + n for n in re.findall(r'^    "([a-z]+-burn)" = \{', (ROOT / "slo/main.tf").read_text(), re.M)}
         self.assertGreater(len(names), 14)
         # Raised from the incident handler's own log, so never routed to triage.

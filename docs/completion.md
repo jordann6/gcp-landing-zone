@@ -228,6 +228,10 @@ make deploy-incident             # with -var dry_run=false (new routes, roles, s
 make deploy-observability        # with -var enable_incident_channel=true -var enable_edge_uptime=true
 make test-self-heal
 make test-remediation
+make deploy-incident             # with -var enable_triage=true, dry_run=false and approvers
+make deploy-slo                  # with -var enable_rollback=true (needs incident/ deployed)
+make deploy-observability        # with enable_incident_channel, enable_triage_routing, enable_orders_alert
+make test-rollback               # not run live yet
 make finops-report               # after the one console step in bootstrap/finops.tf
 ```
 
