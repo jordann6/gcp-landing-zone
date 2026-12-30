@@ -30,6 +30,29 @@ The handler deploys in dry-run. Applying `incident` with `-var dry_run=false`
 is the only way to make it act, and `-var sql_failover_live=true` is a second,
 separate switch for Cloud SQL failover.
 
+### Quarantine only, without GKE or Cloud SQL
+
+`incident/` deploys without `workload/`; its GKE, Cloud SQL and web runbooks then
+skip. `enable_incident_access` is only for Cloud SQL and secrets, so the second
+network apply is not needed either.
+
+```sh
+make deploy
+make deploy-image
+make build-image
+make deploy-network
+make deploy-compute
+make deploy-incident             # repository, identities, topic
+make build-incident
+make deploy-incident             # service, in dry run
+make test-incident
+make deploy-incident             # with -var dry_run=false
+make test-incident
+make deploy-observability        # with -var enable_incident_channel=true
+make test-quarantine-alert
+make destroy
+```
+
 ## Proof, and what each showed (2026-10-06)
 
 | Proof | Result | What it covers |

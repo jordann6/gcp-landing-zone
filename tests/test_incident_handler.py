@@ -238,5 +238,23 @@ class Envelope(unittest.TestCase):
         os.environ.pop("DRY_RUN")
 
 
+class WithoutWorkload(unittest.TestCase):
+    """incident/ can be deployed without workload/, so its runbooks have no target."""
+
+    def test_workload_runbooks_skip_without_calling_anything(self):
+        def no_call(*a, **k):
+            raise AssertionError("called an API with no target")
+
+        saved, handler.call = handler.call, no_call
+        try:
+            cfg = dict(CFG, gke_cluster="", gke_location="", sql_instance="", dry_run=False, sql_live=True)
+            for policy in handler.OPS_ACTIONS:
+                with self.assertRaises(handler.Skip) as e:
+                    handler.ops(cfg, {"incident": {"state": "open", "policy_name": policy}})
+                self.assertIn("not deployed", str(e.exception))
+        finally:
+            handler.call = saved
+
+
 if __name__ == "__main__":
     unittest.main()

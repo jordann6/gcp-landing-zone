@@ -5,7 +5,7 @@ output "ops_topic" {
 
 output "repository" {
   description = "Image repository for scripts/build-incident.sh."
-  value       = "${var.region}-docker.pkg.dev/${local.logging_project}/${google_artifact_registry_repository.incident.repository_id}"
+  value       = local.repository
 }
 
 output "service_account" {

@@ -635,6 +635,9 @@ def ops(cfg, payload):
     action = OPS_ACTIONS.get(policy)
     if not action:
         raise Skip(f"no remediation mapped to policy {policy!r}")
+    needs = "sql_instance" if action == "sql_failover" else "gke_cluster"
+    if not cfg[needs]:
+        raise Skip(f"{action}: workload/ is not deployed, so there is nothing to act on")
     labels = (inc.get("resource") or {}).get("labels") or {}
     out = {"gke_resize": gke_resize, "sql_failover": sql_failover, "web_heal": web_heal}[action](cfg, labels)
     return {**out, "incident_id": inc.get("incident_id")}
