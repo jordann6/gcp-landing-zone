@@ -241,6 +241,17 @@ jobs:
           fi
           echo "Violations fixture blocked as expected."
 
+  # The cost gate also runs these, but only when FINOPS_GATE_ENABLED is on, so
+  # without this job a pull request could break the handlers and stay green.
+  unit:
+    name: Unit tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install PyYAML (same pin as the image)
+        run: python3 -m pip install --quiet "$(grep '^PyYAML==' incident/app/requirements.txt)"
+      - run: python3 -m unittest discover -s tests -v
+
   shell:
     name: Shellcheck
     runs-on: ubuntu-latest
