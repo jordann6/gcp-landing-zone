@@ -44,6 +44,12 @@ resource "google_service_account" "mgmt" {
   project      = local.project
   account_id   = "sa-mgmt-vm"
   display_name = "Management VM (logs, metrics, mirror read)"
+
+  # Quarantine disables this account (incident/, ADR-0011). Without this, any
+  # apply here during an incident would turn it back on.
+  lifecycle {
+    ignore_changes = [disabled]
+  }
 }
 
 resource "google_project_iam_member" "mgmt" {

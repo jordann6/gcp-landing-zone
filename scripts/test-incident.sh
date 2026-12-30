@@ -13,8 +13,9 @@
 #               and Cloud SQL down, plus a closed incident that must do nothing
 #   Live mode   only when the handler runs with dry_run=false (terraform apply
 #               -var dry_run=false in incident/): the VM is really quarantined
-#               (tag, label, snapshot, stopped, service account detached), then
-#               restored. Cloud SQL failover stays dry unless the handler is also applied with -var sql_failover_live=true.
+#               (tag, service account disabled, suspended, label, snapshot), a
+#               token copied off it beforehand is shown to stop working, then
+#               everything is restored. Cloud SQL failover stays dry unless the handler is also applied with -var sql_failover_live=true.
 #
 # SCC itself is not activated (console-only), so the finding is published to the
 # topic the SCC notification config would publish to. Everything downstream of
@@ -95,6 +96,25 @@ else
 	}
 	unbind() { gcloud resource-manager tags bindings delete --tag-value="$TAGNS" --parent="$P_PARENT" --location="$P_ZONE" "$IMP" >/dev/null 2>&1; }
 	trap unbind EXIT
+	# One TLS connection opened before the tag and used again after it. Google
+	# documents that open connections survive a firewall change; this records what
+	# happens here. It is an observation, not a pass or a fail.
+	held() {
+		gcloud compute ssh "$P_NAME" --zone="$P_ZONE" --project="$P_PROJ" --tunnel-through-iap --quiet --command="python3 -c '
+import http.client, time
+c = http.client.HTTPSConnection(\"storage.googleapis.com\", timeout=10)
+c.request(\"GET\", \"/\"); c.getresponse().read(); s = c.sock
+time.sleep(60)
+try:
+    c.request(\"GET\", \"/\"); c.getresponse().read()
+    print(\"survived\" if c.sock is s else \"reconnected\")
+except Exception as e:
+    print(\"cut\", type(e).__name__)
+'" 2>/dev/null | tail -1
+	}
+	HELD="$(mktemp)"
+	held >"$HELD" &
+	HELD_PID=$!
 	BEFORE="$(reach)"
 	[ -n "$BEFORE" ] && [ "$BEFORE" != "000" ] && ok "before the tag: Google APIs reachable from the probe (HTTP $BEFORE)" || bad "before the tag: probe cannot reach the PSC endpoint (HTTP '$BEFORE'); the control would prove nothing"
 	if BIND_ERR="$(gcloud resource-manager tags bindings create --tag-value="$TAGNS" --parent="$P_PARENT" --location="$P_ZONE" "$IMP" 2>&1)"; then
@@ -102,6 +122,8 @@ else
 		sleep 20
 		AFTER="$(reach)"
 		[ "$AFTER" = "000" ] && ok "with the tag: egress cut (SSH over IAP still works, the org allow is final)" || bad "with the tag: probe still reached the endpoint (HTTP '$AFTER')"
+		wait "$HELD_PID"
+		echo "  observed: a connection opened before the tag: $(cat "$HELD")"
 		unbind
 		sleep 20
 		RESTORED="$(reach)"
@@ -110,16 +132,39 @@ else
 		bad "could not bind the secure tag" "$BIND_ERR"
 	fi
 	trap - EXIT
+	rm -f "$HELD"
 fi
 
 section "SCC path: sample finding to $SCC_TOPIC"
 T0="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 FID="lz-test-finding-$(date +%s)"
+# Live mode: copy the VM's own access token first, the way an attacker on it
+# would, and prove it works. Held in a variable, never printed.
+TOKEN=""
+QOUT=""
+V_SA="$(jq -r .service_account <<<"$VM")"
+token_code() {
+	curl -s -m 15 -o /dev/null -w '%{http_code}' -X POST https://logging.googleapis.com/v2/entries:write \
+		-H "Content-Type: application/json" -H @<(printf 'Authorization: Bearer %s' "$TOKEN") \
+		-d "{\"dryRun\":true,\"entries\":[{\"logName\":\"projects/${V_PROJ}/logs/lz-token-test\",\"resource\":{\"type\":\"global\"},\"textPayload\":\"x\"}]}"
+}
+if [ "$DRY" = "false" ]; then
+	TJSON="$(gcloud compute ssh "$V_NAME" --zone="$V_ZONE" --project="$V_PROJ" --tunnel-through-iap --quiet \
+		--command="curl -s -H 'Metadata-Flavor: Google' http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token" 2>/dev/null)"
+	TOKEN="$(jq -r '.access_token // empty' <<<"$TJSON" 2>/dev/null)"
+	# The metadata server hands out cached tokens with as little as 5 minutes
+	# left. A refusal after this time proves nothing, the token just ran out.
+	T_EXP=$(($(date +%s) + $(jq -r '.expires_in // 0' <<<"$TJSON" 2>/dev/null || echo 0) - 15))
+	TJSON=""
+	CODE="$(token_code)"
+	[ -n "$TOKEN" ] && [ "$CODE" = "200" ] && ok "a token copied off the VM works before quarantine" || bad "copied token returned HTTP $CODE before quarantine; the check after it would prove nothing"
+fi
 V_ID="$(gcloud compute instances describe "$V_NAME" --zone="$V_ZONE" --project="$V_PROJ" --format='value(id)' "$IMP")"
 RES="//compute.googleapis.com/projects/${V_NUM}/zones/${V_ZONE}/instances/${V_NAME}"
 publish "$SCC_TOPIC" "{\"notificationConfigName\":\"test\",\"finding\":{\"name\":\"$FID\",\"category\":\"LZ_TEST\",\"severity\":\"HIGH\",\"state\":\"ACTIVE\",\"resourceName\":\"$RES\"}}" || bad "publish to $SCC_TOPIC failed"
 if OUT="$(wait_log "jsonPayload.event=\"handled\" AND jsonPayload.finding=\"$FID\"" "$T0")"; then
-	ok "handler quarantine decision: $(jq -c '{steps, dry_run}' <<<"$OUT")"
+	QOUT="$OUT"
+	ok "handler quarantine decision: $(jq -c '{outcome, steps, dry_run}' <<<"$OUT")"
 	if [ "$DRY" = "true" ]; then
 		[ "$(jq -r '.dry_run' <<<"$OUT")" = "true" ] && ok "dry-run: the VM was left alone" || bad "dry_run flag disagrees with the deployed setting"
 		STATUS="$(gcloud compute instances describe "$V_NAME" --zone="$V_ZONE" --project="$V_PROJ" --format='value(status)' "$IMP")"
@@ -141,20 +186,60 @@ if [ "$DRY" = "false" ]; then
 	section "Live quarantine result on $V_NAME"
 	INST="$(gcloud compute instances describe "$V_NAME" --zone="$V_ZONE" --project="$V_PROJ" --format=json "$IMP")"
 	[ "$(jq -r '.labels.quarantine // empty' <<<"$INST")" = "true" ] && ok "labeled quarantine=true" || bad "label missing"
-	[ "$(jq -r .status <<<"$INST")" = "TERMINATED" ] && ok "instance stopped" || bad "instance is $(jq -r .status <<<"$INST")"
-	[ "$(jq -r '.serviceAccounts // [] | length' <<<"$INST")" = "0" ] && ok "service account detached" || bad "service account still attached"
-	SNAPS="$(gcloud compute snapshots list --project="$V_PROJ" --filter="labels.source-instance=$V_NAME" --format='value(name)' "$IMP")"
+	[ "$(jq -r .outcome <<<"${QOUT:-null}")" = "CONTAINED" ] && ok "handler reports CONTAINED: $(jq -c .evidence <<<"$QOUT")" || bad "handler outcome is not CONTAINED" "${QOUT:0:400}"
+	VSTATUS="$(jq -r .status <<<"$INST")"
+	case "$VSTATUS" in
+	SUSPENDED) ok "instance suspended, memory kept" ;;
+	TERMINATED) bad "instance stopped, not suspended: contained, but memory was lost" ;;
+	*) bad "instance is $VSTATUS" ;;
+	esac
+	SA_OFF="$(gcloud iam service-accounts describe "$V_SA" --project="$V_PROJ" --format='value(disabled)' "$IMP")"
+	[ "$SA_OFF" = "True" ] && ok "service account disabled" || bad "service account is not disabled ($SA_OFF)"
+	if [ -n "$TOKEN" ]; then
+		# Disabling takes a while to reach every service, so poll and time it.
+		T_TOK="$(date +%s)"
+		for _ in $(seq 1 60); do
+			CODE="$(token_code)"
+			case "$CODE" in 401 | 403) break ;; esac
+			[ "$(date +%s)" -ge "$T_EXP" ] && break
+			sleep 10
+		done
+		if [ "$(date +%s)" -ge "$T_EXP" ]; then
+			skip "the copied token reached its own expiry first, so its refusal would prove nothing; run again"
+		else
+			case "$CODE" in 401 | 403) ok "the copied token is refused before it expires (HTTP $CODE, $(($(date +%s) - T_TOK))s after this check began)" ;; *) bad "the copied token still works 10 minutes later (HTTP $CODE)" ;; esac
+		fi
+	fi
+	# Only this run's: older ones may be evidence from a real incident.
+	SNAPS="$(gcloud compute snapshots list --project="$V_PROJ" --filter="labels.source-instance=$V_NAME AND creationTimestamp>=$T0" --format='value(name)' "$IMP")"
 	[ -n "$SNAPS" ] && ok "disk snapshot taken: $SNAPS" || bad "no snapshot labeled source-instance=$V_NAME"
 	PARENT="//compute.googleapis.com/projects/${V_NUM}/zones/${V_ZONE}/instances/${V_ID}"
 	BOUND="$(gcloud resource-manager tags bindings list --parent="$PARENT" --location="$V_ZONE" --format='value(tagValue)' "$IMP")"
 	grep -q "$TAGVAL" <<<"$BOUND" && ok "quarantine secure tag bound" || bad "tag not bound ($BOUND)"
 
 	section "Restore $V_NAME"
+	# An unfinished quarantine is redelivered for up to a day and would undo this.
+	SCC_SUB="$(jq -r .scc_sub <<<"$H")"
+	gcloud pubsub subscriptions seek "$SCC_SUB" --project="$LOGGING" --time="$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$IMP" >/dev/null 2>&1 && ok "pending quarantine messages dropped" || bad "could not drop pending messages on $SCC_SUB; the VM may be quarantined again"
+	for _ in $(seq 1 30); do
+		VSTATUS="$(gcloud compute instances describe "$V_NAME" --zone="$V_ZONE" --project="$V_PROJ" --format='value(status)' "$IMP")"
+		case "$VSTATUS" in SUSPENDING | STOPPING) sleep 10 ;; *) break ;; esac
+	done
 	gcloud resource-manager tags bindings delete --tag-value="$TAGNS" --parent="$PARENT" --location="$V_ZONE" "$IMP" >/dev/null 2>&1 && ok "tag unbound" || bad "tag unbind failed"
 	gcloud compute instances remove-labels "$V_NAME" --labels=quarantine --zone="$V_ZONE" --project="$V_PROJ" "$IMP" >/dev/null 2>&1 && ok "label removed" || bad "label removal failed"
-	gcloud compute instances set-service-account "$V_NAME" --zone="$V_ZONE" --project="$V_PROJ" \
-		--service-account="sa-mgmt-vm@${V_PROJ}.iam.gserviceaccount.com" --scopes=cloud-platform "$IMP" >/dev/null 2>&1 && ok "service account reattached" || bad "service account reattach failed"
-	gcloud compute instances start "$V_NAME" --zone="$V_ZONE" --project="$V_PROJ" "$IMP" >/dev/null 2>&1 && ok "instance started" || bad "instance start failed"
+	# After a real incident, wait at least 60 minutes before enabling the account:
+	# a stolen token works again until it expires. This token is the test's own.
+	gcloud iam service-accounts enable "$V_SA" --project="$V_PROJ" "$IMP" >/dev/null 2>&1 && ok "service account enabled" || bad "service account enable failed"
+	UP=start
+	[ "$VSTATUS" = "SUSPENDED" ] && UP=resume
+	[ "$VSTATUS" = "RUNNING" ] && ok "instance was never halted, nothing to bring back" || gcloud compute instances "$UP" "$V_NAME" --zone="$V_ZONE" --project="$V_PROJ" "$IMP" >/dev/null 2>&1 && ok "instance back up ($UP)" || bad "instance $UP failed"
+	NOW="$(gcloud compute instances describe "$V_NAME" --zone="$V_ZONE" --project="$V_PROJ" --format=json "$IMP")"
+	SA_OFF="$(gcloud iam service-accounts describe "$V_SA" --project="$V_PROJ" --format='value(disabled)' "$IMP")"
+	if [ "$(jq -r .status <<<"$NOW")" = "RUNNING" ] && [ "$(jq -r '.labels.quarantine // empty' <<<"$NOW")" = "" ] && [ "$SA_OFF" != "True" ]; then
+		ok "restored: running, label gone, account enabled"
+	else
+		bad "restore is incomplete; check $V_NAME and $V_SA by hand"
+	fi
 	for s in $SNAPS; do
 		gcloud compute snapshots delete "$s" --project="$V_PROJ" --quiet "$IMP" >/dev/null 2>&1 && ok "snapshot $s deleted" || bad "snapshot $s not deleted (verify-teardown will flag it)"
 	done

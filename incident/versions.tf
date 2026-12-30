@@ -56,3 +56,12 @@ data "terraform_remote_state" "workload" {
     impersonate_service_account = var.terraform_service_account
   }
 }
+
+data "terraform_remote_state" "compute" {
+  backend = "gcs"
+  config = {
+    bucket                      = var.state_bucket
+    prefix                      = "landing-zone/compute"
+    impersonate_service_account = var.terraform_service_account
+  }
+}

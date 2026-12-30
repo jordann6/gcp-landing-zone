@@ -116,6 +116,13 @@ billing export. The session found 11 issues, all fixed or documented; see
 [docs/completion.md](docs/completion.md#proof-2026-11-18). ADRs 0006 to 0009
 record the decisions.
 
+Changed 2026-12-30: VM quarantine now contains before it collects evidence,
+disables the VM's service account, suspends the VM to keep its memory, and reads
+the state back to report CONTAINED, PARTIAL or FAILED
+([ADR-0011](docs/adr/0011-quarantine-contains-first-and-verifies.md)). The live
+quarantine result above is for the earlier order. The new one has local tests
+only.
+
 Added 2026-12-29: incident triage, a second Cloud Run service in `incident/`
 that groups related ops alerts into one incident and lists recent changes as
 suspects ([ADR-0010](docs/adr/0010-incident-triage-as-a-separate-service.md)).
@@ -316,7 +323,7 @@ pass.
 | COS and Ubuntu GKE node pools RUNNING | The allowlist does not strand GKE |
 | IAM grant found in the Asset Inventory feed and BigQuery export, then reverted | Config history |
 | Forced egress denials open an ops alert in about 3 minutes | Observability |
-| Sample SCC finding quarantines the management VM, then it is restored; GKE pool resized 2 to 3 and back | Incident handler (live mode) |
+| Sample SCC finding quarantines the management VM, then it is restored (the 2026-10-06 order; the ADR-0011 order is not proven live yet); GKE pool resized 2 to 3 and back | Incident handler (live mode) |
 | No secret value in any of 7 state objects; `SECRET_ROTATE` published; stale-secret alert opens | Secrets lifecycle |
 
 Added 2026-11-18, proven live the same day:
