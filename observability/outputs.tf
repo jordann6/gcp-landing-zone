@@ -17,5 +17,14 @@ output "alert_policies" {
     { for k, p in google_monitoring_alert_policy.threshold : k => p.display_name },
     { for k, p in google_monitoring_alert_policy.mgmt_uptime : k => p.display_name },
     { for p in google_monitoring_alert_policy.orders_errors : "orders-api-errors" => p.display_name },
+    { for k, p in google_monitoring_alert_policy.incident : "incident-${k}" => p.display_name },
+    { for p in google_monitoring_alert_policy.triage_stalled : "triage-stalled" => p.display_name },
+    { for p in google_monitoring_alert_policy.triage_gap : "triage-gap" => p.display_name },
+    { for p in google_monitoring_alert_policy.incident_emails : "incident-emails" => p.display_name },
   )
+}
+
+output "incident_channel" {
+  description = "Pub/Sub channel to the incident topic, or null when it is off."
+  value       = one(google_monitoring_notification_channel.incident[*].name)
 }

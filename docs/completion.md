@@ -231,6 +231,8 @@ make test-remediation
 make deploy-incident             # with -var enable_triage=true, dry_run=false and approvers
 make deploy-slo                  # with -var enable_rollback=true (needs incident/ deployed)
 make deploy-observability        # with enable_incident_channel, enable_triage_routing, enable_orders_alert
+                                 # and one_email_per_incident for one email per incident
+                                 # (then keep enable_triage=true on every later incident/ apply)
 make test-rollback               # not run live yet
 make finops-report               # after the one console step in bootstrap/finops.tf
 ```

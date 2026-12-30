@@ -129,7 +129,9 @@ self-heal runs alone up to three times an hour, a node pool resize or Cloud SQL
 failover waits for `make approve ID=...`, and security actions stay automatic
 ([ADR-0012](docs/adr/0012-action-levels-and-approvals.md)). A failing orders-api
 release opens an incident, and the handler asks to move traffic back to the last
-healthy release ([ADR-0013](docs/adr/0013-release-rollback.md)). Local tests only.
+healthy release ([ADR-0013](docs/adr/0013-release-rollback.md)). With
+`one_email_per_incident`, one email per incident lists the suspects and replaces
+the email per alert. Local tests only.
 
 Added 2026-12-29: incident triage, a second Cloud Run service in `incident/`
 that groups related ops alerts into one incident and lists recent changes as

@@ -71,8 +71,26 @@ needed. This comes from the docs and the code and is not proven live.
 - A second service, identity and subscription to deploy and tear down. It is
   off by default (`enable_triage` in `incident/`, `enable_triage_routing` in
   `observability/`).
-- The notification is a structured log record for now. The existing per-alert
-  emails stay on, so grouping does not yet reduce what reaches a person.
+- With `one_email_per_incident` in `observability/`, a log-match alert emails each
+  incident when it opens, with the likely first service and the top three
+  suspects. It emails again only if the incident gets more severe or a critical
+  alert opens on another service, often the real cause: a node alert opens minutes
+  after the edge alert. So an edge outage caused by a node is two emails. Other
+  later alerts are only in the log, even if they change the likely first service.
+  These emails do not say when an incident ends. The per-alert emails for the grouped policies stop. Off
+  by default, and not proven live.
+- Triage is then the only path to a person for those alerts. `lz-ops-triage-stalled`
+  emails when an alert has waited more than 2 minutes for it, which with metric
+  lag means 3 to 6 minutes, and repeats hourly. `lz-ops-triage-gap` emails when it
+  skips a message it cannot read or loses its subscription. Not covered: Monitoring
+  failing to publish, and a log entry or its alert policy failing after triage has
+  accepted the message.
+- An alert that Monitoring reopens stays in its incident. If that had recovered,
+  it counts as a new episode and is emailed again, and the search for changes runs
+  up to the reopening. The Pub/Sub publish time puts opens and closes in order.
+- Google allows 2 new log-match alerts a minute and 20 emails a day per policy, and
+  drops the rest. Critical and warning incidents have a policy each, and
+  `lz-ops-incident-emails`, which has no such limit, says when some may be missing.
 - The service writes incident records, so its identity is read-only toward
   infrastructure, not strictly read-only.
 - If a worker dies between claiming a notice and writing it, that notice waits

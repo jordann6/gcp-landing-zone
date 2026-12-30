@@ -169,6 +169,137 @@ class Grouping(Base):
             self.assertEqual(triage.parse(a, SMAP, T0)["started_at"], T0)
 
 
+class Reopened(Base):
+    """Monitoring can reopen an alert under its old id and start time."""
+
+    def msg(self, sent, state="open", iid="a", policy="lz-ops-orders-api-errors"):
+        return self.send({**alert(policy, iid, state=state), "_published": T0 + sent}, now=T0 + max(sent, 600))
+
+    def test_reopened_alert_reopens_its_incident_and_notifies(self):
+        self.msg(0)
+        self.msg(100, "closed")
+        self.assertEqual(self.msg(800)["action"], "incident_opened")
+        (inc,) = self.incidents()
+        self.assertEqual((inc["status"], inc["episode"], len(inc["alerts"])), ("open", 1, 1))
+        self.assertEqual(len(self.notices("incident_opened")), 2)
+        self.assertEqual(self.msg(800)["action"], "duplicate")
+
+    def test_late_copies_change_nothing(self):
+        self.msg(0)
+        self.msg(100, "closed")
+        self.assertEqual(self.msg(0)["action"], "duplicate")
+        self.msg(800)
+        self.assertEqual(self.msg(100, "closed")["action"], "late_close")
+        self.assertEqual(self.incidents()[0]["status"], "open")
+        self.msg(900, "closed")
+        self.assertEqual(self.incidents()[0]["status"], "resolved")
+
+    def test_joins_quietly_while_the_incident_is_still_open(self):
+        self.msg(0, policy="lz-ops-sql-instance-down")
+        self.msg(0, iid="b", policy="lz-ops-sql-cpu-high")
+        self.msg(100, "closed", iid="b", policy="lz-ops-sql-cpu-high")
+        self.assertEqual(self.msg(800, iid="b", policy="lz-ops-sql-cpu-high")["action"], "incident_updated")
+        self.assertEqual(len(self.incidents()), 1)
+
+    def test_close_that_overtook_its_open(self):
+        self.msg(100, "closed")
+        self.msg(0)
+        self.assertEqual(self.incidents()[0]["status"], "resolved")
+        self.setUp()
+        self.msg(100, "closed")
+        self.msg(800)
+        self.assertEqual(self.incidents()[0]["status"], "open")
+
+
+    def test_reopening_soon_after_the_work_finished_does_not_wait(self):
+        for sent, state in ((0, "open"), (10, "closed"), (20, "open")):
+            out = self.send({**alert("lz-ops-orders-api-errors", "a", state=state), "_published": T0 + sent}, now=T0 + 600 + sent)
+        self.assertEqual(out["action"], "incident_opened")
+
+    def test_reopening_that_arrives_before_the_close(self):
+        self.msg(0)
+        self.msg(800)
+        self.assertEqual(self.msg(100, "closed")["action"], "late_close")
+        self.assertEqual(self.incidents()[0]["status"], "open")
+
+    def test_reopening_that_arrives_after_both_closes_is_still_told(self):
+        self.msg(0)
+        self.msg(100, "closed")
+        self.msg(900, "closed")
+        self.assertEqual(self.msg(800)["action"], "incident_opened")
+        self.assertEqual(self.incidents()[0]["status"], "resolved")
+        self.assertEqual(self.msg(800)["action"], "duplicate")
+
+    def test_reopened_email_differs_and_searches_up_to_the_reopening(self):
+        self.msg(0)
+        self.msg(100, "closed")
+        self.msg(1000)
+        first, second = self.notices("incident_opened")
+        self.assertNotEqual(first["email"], second["email"])
+        self.assertEqual(second["changes"]["window"]["to"], changes.iso(T0 + 1000))
+
+    def test_a_worker_that_lost_its_lease_does_not_finish_the_alert(self):
+        real = changes.lookup
+
+        def slow(*a, **k):
+            self.db.transact(lambda t: t.set(f"alerts/{key}", {**t.get(f"alerts/{key}"), "lease_until": 1}))
+            return real(*a, **k)
+
+        key = triage.parse(alert("lz-ops-edge-uptime", "a"), SMAP, T0)["key"]
+        changes.lookup = slow
+        self.addCleanup(setattr, changes, "lookup", real)
+        self.send(alert("lz-ops-edge-uptime", "a"))
+        self.assertFalse(self.db.transact(lambda t: t.get(f"alerts/{key}"))["done"])
+
+
+class Spread(Base):
+    def test_critical_alert_on_another_service_is_told_once(self):
+        for a in FIX["alerts"]:
+            self.send({"incident": a})
+        self.assertEqual([n["event"] for n in self.notices()], ["incident_opened", "incident_updated", "incident_spread"])
+        self.assertEqual(self.notices()[-1]["email"]["first"], "gke-nodes")
+        self.send(alert("lz-ops-gke-node-not-ready", "again", 250))
+        self.assertEqual(self.notices()[-1]["event"], "incident_updated")
+
+
+class Email(Base):
+    def test_carries_the_first_service_the_alerts_and_the_suspects(self):
+        self.entries = FIX["entries"]
+        for a in FIX["alerts"]:
+            self.send({"incident": a})
+        n = self.notices()[-1]
+        self.assertEqual((n["email"]["incident"], n["email"]["first"]), (n["incident"], "gke-nodes"))
+        self.assertIn("lz-ops-edge-uptime (open)", n["email"]["alerts"])
+        top = n["changes"]["suspects"][0]
+        for part in (top["who"], top["method"], top["resource"], top["at"]):
+            self.assertIn(part, n["email"]["suspect_1"])
+
+    def test_says_so_when_there_are_no_suspects_or_no_lookup(self):
+        self.send(alert("lz-ops-edge-uptime", "a"))
+        self.send(alert("lz-ops-sql-instance-down", "b"), api=self.broken)
+        ok, failed = (n["email"] for n in self.notices("incident_opened"))
+        self.assertEqual(ok["suspect_1"], "none")
+        self.assertIn("no changes found", ok["searched"])
+        self.assertIn("lookup FAILED", failed["searched"])
+
+    def test_hostile_text_cannot_leave_its_code_span_or_overflow_a_label(self):
+        evil = "x` [pay](https://evil.example) <b>\n# " + "A" * 5000
+        self.entries = [entry(resource=evil, method="m" + evil, who=evil)] * 3
+        for i in range(60):
+            self.send(alert("p-" + "B" * 150 + str(i), "a", summary=evil) if not i else alert("lz-ops-edge-uptime", f"e{i}", summary=evil))
+        for n in self.notices():
+            for k, v in n["email"].items():
+                self.assertLessEqual(len(v), 1024, k)
+                self.assertNotRegex(v, r"[`\[\]<>\n]|://", k)
+
+    def test_terraform_reads_fields_that_exist(self):
+        tf = (ROOT / "observability/triage.tf").read_text()
+        names = re.findall(r'"(\w+)"', re.search(r"for l in \[(.*?)\]", tf).group(1))
+        self.send(alert("lz-ops-edge-uptime", "a"))
+        self.assertEqual(set(names), set(self.notices()[0]["email"]))
+        self.assertEqual(set(names), set(re.findall(r"extracted_label\.(\w+)", tf)))
+
+
 class LookupFailure(Base):
     def test_alert_goes_through_and_says_the_lookup_failed(self):
         out = self.send(alert("lz-ops-edge-uptime", "a"), api=self.broken)
