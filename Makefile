@@ -137,6 +137,10 @@ deploy-incident: ## Incident root (SCC + ops alerts to a private Cloud Run handl
 build-incident: ## Build and push the handler image, write incident/image.auto.tfvars (needs docker)
 	scripts/build-incident.sh
 
+.PHONY: approve
+approve: ## Approve one handler action as yourself: make approve ID=<request id from the email>
+	scripts/approve.sh "$(ID)"
+
 .PHONY: test-incident
 test-incident: ## Publish a sample finding and alerts to the topics; prove the handler's decision and (live mode) the quarantine
 	scripts/test-incident.sh
@@ -146,8 +150,8 @@ test-quarantine-alert: ## Break the quarantine on purpose: it reports PARTIAL, t
 	scripts/test-quarantine-alert.sh
 
 .PHONY: test-handler
-test-handler: ## Unit tests for the incident handler (stubbed APIs, no credentials)
-	python3 -m unittest tests.test_incident_handler tests.test_handler_remediation tests.test_quarantine
+test-handler: ## Unit tests for the incident handler (stubbed APIs, no credentials, needs PyYAML)
+	python3 -m unittest tests.test_incident_handler tests.test_handler_remediation tests.test_quarantine tests.test_actions
 
 .PHONY: test-triage
 test-triage: ## Unit tests for incident triage: replayed alerts, stubbed APIs, no credentials (needs PyYAML)

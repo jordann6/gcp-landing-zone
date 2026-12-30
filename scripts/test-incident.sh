@@ -16,7 +16,11 @@
 #               -var dry_run=false in incident/): the VM is really quarantined
 #               (tag, service account disabled, suspended, label, snapshot), a
 #               token copied off it beforehand is shown to stop working, then
-#               everything is restored. Cloud SQL failover stays dry unless the handler is also applied with -var sql_failover_live=true.
+#               everything is restored. The GKE
+#               resize waits for an approval, given here as you (you must be in
+#               incident/'s approvers), then is scaled back. Cloud SQL failover
+#               stays dry unless the handler is also applied with
+#               -var sql_failover_live=true, and then it only asks.
 #
 # SCC itself is not activated (console-only), so the finding is published to the
 # topic the SCC notification config would publish to. Everything downstream of
@@ -194,17 +198,39 @@ else
 	T2="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 	IID="lz-test-gke-$(date +%s)"
 	publish "$OPS_TOPIC" "$(inc lz-ops-gke-node-not-ready open "$IID" "{\"cluster_name\":\"$GKE_CLUSTER\"}")"
-	if OUT="$(wait_log "jsonPayload.event=\"handled\" AND jsonPayload.incident_id=\"$IID\"" "$T2")"; then
-		ok "GKE node-not-ready alert -> $(jq -c '{action, from, to, dry_run}' <<<"$OUT")"
-		if [ "$DRY" = "false" ]; then
-			# The handler's resize is still an operation on the cluster; retry until it clears.
-			BACK=""
-			for _ in $(seq 1 20); do
-				gcloud container clusters resize "$GKE_CLUSTER" --node-pool=pool-default --num-nodes="$(jq -r .from <<<"$OUT")" \
-					--zone="$V_ZONE" --project="$V_PROJ" --quiet "$IMP" >/dev/null 2>&1 && { BACK=1; break; }
-				sleep 15
-			done
-			[ -n "$BACK" ] && ok "node pool scaled back to $(jq -r .from <<<"$OUT")" || bad "scale-back failed; resize pool-default by hand"
+	if OUT="$(wait_log "jsonPayload.incident_id=\"$IID\" AND (jsonPayload.event=\"handled\" OR jsonPayload.event=\"skipped\")" "$T2")"; then
+		if [ "$(jq -r '.reason // empty' <<<"$OUT" | grep -c 'too recently')" = 1 ]; then
+			skip "GKE resize: $(jq -r .reason <<<"$OUT") (it ran less than 30 minutes ago)"
+		elif [ "$(jq -r .event <<<"$OUT")" = "skipped" ]; then
+			bad "GKE alert was skipped: $(jq -r .reason <<<"$OUT")"
+		else
+			ok "GKE node-not-ready alert -> $(jq -c '{action, decision, from, to, dry_run}' <<<"$OUT")"
+			TA="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+			RID="$(jq -r '.request // empty' <<<"$OUT")"
+			if [ "$DRY" = "false" ] && [ -z "$RID" ]; then
+				bad "a live resize did not ask for approval"
+			elif [ "$DRY" = "false" ] && ! APPROVAL="$(YES=1 "$ROOT/scripts/approve.sh" "$RID" 2>&1)"; then
+				bad "approving $RID did not run the resize" "$APPROVAL"
+			elif [ "$DRY" = "false" ]; then
+				ok "approved $RID as you: $(tail -1 <<<"$APPROVAL")"
+				WHO="$(gcloud config get-value account 2>/dev/null)"
+				AUDIT="protoPayload.serviceName=\"firestore.googleapis.com\" AND protoPayload.authenticationInfo.principalEmail=\"$WHO\" AND protoPayload.methodName:\"CreateDocument\" AND timestamp>=\"$TA\""
+				LOGGED=""
+				for _ in $(seq 1 12); do
+					LOGGED="$(gcloud logging read "$AUDIT" --project="$LOGGING" --limit=1 --format='value(protoPayload.methodName)' "$IMP" 2>/dev/null)"
+					[ -n "$LOGGED" ] && break
+					sleep 10
+				done
+				[ -n "$LOGGED" ] && ok "the audit log names you as the approver" || bad "no audit log entry names the approver"
+				# The handler's resize is still an operation on the cluster; retry until it clears.
+				BACK=""
+				for _ in $(seq 1 20); do
+					gcloud container clusters resize "$GKE_CLUSTER" --node-pool=pool-default --num-nodes="$(jq -r .from <<<"$OUT")" \
+						--zone="$V_ZONE" --project="$V_PROJ" --quiet "$IMP" >/dev/null 2>&1 && { BACK=1; break; }
+					sleep 15
+				done
+				[ -n "$BACK" ] && ok "node pool scaled back to $(jq -r .from <<<"$OUT")" || bad "scale-back failed; resize pool-default by hand"
+			fi
 		fi
 	else
 		bad "GKE alert produced no decision within ${POLL_SECONDS}s"
@@ -215,6 +241,8 @@ else
 	publish "$OPS_TOPIC" "$(inc lz-ops-sql-instance-down open "$IID" "{\"database_id\":\"${V_PROJ}:${SQL_NAME}\"}")"
 	if OUT="$(wait_log "jsonPayload.incident_id=\"$IID\" AND (jsonPayload.event=\"handled\" OR jsonPayload.event=\"skipped\")" "$T3")"; then
 		ok "Cloud SQL down alert -> $(jq -c . <<<"$OUT" | cut -c1-160)"
+		# A live handler asked for a failover. Closing the alert cancels it.
+		[ -z "$(jq -r '.request // empty' <<<"$OUT")" ] || publish "$OPS_TOPIC" "$(inc lz-ops-sql-instance-down closed "$IID" "{}")"
 	else
 		bad "Cloud SQL alert produced no decision within ${POLL_SECONDS}s"
 	fi

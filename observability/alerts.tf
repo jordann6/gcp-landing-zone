@@ -356,6 +356,82 @@ resource "google_monitoring_alert_policy" "threshold" {
   depends_on = [google_monitoring_monitored_project.scope]
 }
 
+# ---- a person is needed -------------------------------------------------------
+#
+# These match the log entry itself instead of counting it, so the email carries
+# the request ID and does not wait for a new log-based metric to become usable.
+# Each distinct set of labels notifies separately, up to 20 a day per policy, so
+# labels hold short fixed text, resource names and counts. Error text and anything
+# from the alert stays in the log entry.
+#
+# Email only. Like handler_log_policies, they must not publish to the topic the
+# handler reads.
+
+resource "google_monitoring_alert_policy" "person_needed" {
+  for_each = var.enable_incident_channel ? {
+    "approval-needed" = {
+      severity = "WARNING"
+      labels   = ["request", "what", "reason", "expires"]
+      content  = <<-EOT
+        The handler wants to: $${log.extracted_label.what}
+
+        Why it asks: $${log.extracted_label.reason}. Expires: $${log.extracted_label.expires}
+
+        To allow it, from the repository: `make approve ID=$${log.extracted_label.request}`
+
+        Do nothing to refuse. The request is cancelled if the alert clears.
+      EOT
+    }
+    "action-blocked" = {
+      severity = "ERROR"
+      labels   = ["action", "reason"]
+      content  = <<-EOT
+        An action did not run, or its result is unknown: $${log.extracted_label.action}
+
+        $${log.extracted_label.reason}
+
+        An approved change that started is never retried, so check the resource by
+        hand. The cause is jsonPayload.detail in the handler's action_blocked log entry.
+      EOT
+    }
+  } : {}
+
+  project      = local.logging_project
+  display_name = "lz-ops-${each.key}"
+  combiner     = "OR"
+  severity     = each.value.severity
+
+  conditions {
+    display_name = each.key
+
+    condition_matched_log {
+      filter           = <<-EOT
+        resource.type="cloud_run_revision"
+        AND resource.labels.service_name="incident-handler"
+        AND jsonPayload.event="${replace(each.key, "-", "_")}"
+      EOT
+      label_extractors = { for l in each.value.labels : l => "EXTRACT(jsonPayload.${l})" }
+    }
+  }
+
+  alert_strategy {
+    auto_close = "1800s"
+
+    notification_rate_limit {
+      period = "300s"
+    }
+  }
+
+  notification_channels = google_monitoring_notification_channel.ops[*].id
+
+  documentation {
+    content   = each.value.content
+    mime_type = "text/markdown"
+  }
+
+  depends_on = [google_monitoring_monitored_project.scope]
+}
+
 # ---- management VM uptime ----------------------------------------------------
 
 resource "google_monitoring_alert_policy" "mgmt_uptime" {

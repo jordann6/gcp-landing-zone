@@ -27,7 +27,8 @@ make deploy-observability        # with -var enable_incident_channel=true
 ```
 
 The handler deploys in dry-run. Applying `incident` with `-var dry_run=false`
-is the only way to make it act, and `-var sql_failover_live=true` is a second,
+is the only way to make it act (also pass `-var 'approvers=["user:<you>"]'`, or
+nobody can approve a resize or failover), and `-var sql_failover_live=true` is a second,
 separate switch for Cloud SQL failover.
 
 ### Quarantine only, without GKE or Cloud SQL

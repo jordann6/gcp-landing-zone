@@ -14,6 +14,8 @@ import unittest
 google = types.ModuleType("google")
 google.auth = types.ModuleType("google.auth")
 google.auth.default = lambda scopes=None: (None, None)
+google.auth.exceptions = types.ModuleType("google.auth.exceptions")
+google.auth.exceptions.GoogleAuthError = type("GoogleAuthError", (Exception,), {})
 transport = types.ModuleType("google.auth.transport")
 requests_mod = types.ModuleType("google.auth.transport.requests")
 requests_mod.AuthorizedSession = object
@@ -21,6 +23,7 @@ sys.modules.update(
     {
         "google": google,
         "google.auth": google.auth,
+        "google.auth.exceptions": google.auth.exceptions,
         "google.auth.transport": transport,
         "google.auth.transport.requests": requests_mod,
     }
@@ -180,14 +183,14 @@ class Ops(unittest.TestCase):
         self.assertTrue(out["dry_run"])
         self.assertTrue(all(m == "GET" for m, _ in rec.calls))
 
-    def test_sql_failover_live_posts_failover(self):
-        cfg = dict(CFG, dry_run=False, sql_live=True)
-        out, rec = self.run_ops(
-            cfg,
-            self.inc("lz-ops-sql-instance-down", labels={"database_id": "app-prod-x:pg-prod-ab"}),
-            {"instances/pg-prod-ab": {"settings": {"availabilityType": "REGIONAL", "settingsVersion": 7}}},
-        )
-        self.assertEqual(out["action"], "sql_failover")
+    def test_sql_failover_plan_posts_failover(self):
+        """The approval in front of it is in test_actions.py."""
+        rec = Recorder({"instances/pg-prod-ab": {"settings": {"availabilityType": "REGIONAL", "settingsVersion": 7}}})
+        orig, handler.call = handler.call, rec
+        try:
+            handler.sql_failover(CFG, {"database_id": "app-prod-x:pg-prod-ab"}).run()
+        finally:
+            handler.call = orig
         self.assertIn(("POST", "https://sqladmin.googleapis.com/v1/projects/app-prod-x/instances/pg-prod-ab/failover"), rec.calls)
 
 

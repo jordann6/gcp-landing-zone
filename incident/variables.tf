@@ -87,3 +87,14 @@ variable "triage_lookback_minutes" {
     error_message = "triage_lookback_minutes must be between 30 and 60."
   }
 }
+
+variable "approvers" {
+  description = "Who may approve a handler action with make approve, as IAM members (user:you@example.com). Empty means nobody can, so every action that needs approval expires."
+  type        = list(string)
+  default     = []
+
+  validation {
+    condition     = alltrue([for m in var.approvers : startswith(m, "user:") || startswith(m, "group:")])
+    error_message = "approvers must be people: user: or group: members, never a service account."
+  }
+}

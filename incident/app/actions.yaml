@@ -1,0 +1,25 @@
+# What the handler may do alone, what needs a person, and how often.
+#
+# level         auto      runs without asking
+#               approve   waits for make approve ID=...
+#               suggest   only logged. Also what an action missing here gets
+# gap_minutes   least time between two runs of the same action
+# max_per_hour  after this many runs in an hour, an auto action needs approval
+# security      containment. Always auto and never waits on the approval
+#               database, because waiting helps an attacker (ADR-0012)
+#
+# DRY_RUN overrides all of it. A file that does not load leaves every action
+# that is not security at suggest.
+
+approval_minutes: 30
+
+actions:
+  web_heal: { level: auto, gap_minutes: 10, max_per_hour: 3 }
+  gke_resize: { level: approve, gap_minutes: 30 }
+  sql_failover: { level: approve, gap_minutes: 60 }
+  # Not built yet. The rule comes first, so the action can never ship without one.
+  release_rollback: { level: approve, gap_minutes: 30 }
+
+  quarantine: { level: auto, security: true }
+  open_firewall: { level: auto, security: true }
+  human_grant: { level: auto, security: true }
