@@ -102,6 +102,10 @@ resource "google_sql_database_instance" "primary" {
       value = "error"
     }
     database_flags {
+      name  = "log_error_verbosity"
+      value = "default"
+    }
+    database_flags {
       name  = "log_min_error_statement"
       value = "error"
     }
@@ -196,6 +200,10 @@ resource "google_sql_database_instance" "replica" {
     database_flags {
       name  = "log_min_messages"
       value = "error"
+    }
+    database_flags {
+      name  = "log_error_verbosity"
+      value = "default"
     }
     database_flags {
       name  = "log_min_error_statement"
