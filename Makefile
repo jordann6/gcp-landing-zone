@@ -149,6 +149,14 @@ test-incident: ## Publish a sample finding and alerts to the topics; prove the h
 test-quarantine-alert: ## Break the quarantine on purpose: it reports PARTIAL, the alert opens, the retry recovers (live mode)
 	scripts/test-quarantine-alert.sh
 
+.PHONY: test-suspend-fallback
+test-suspend-fallback: ## A VM that ignores suspend is stopped instead, then restored (live mode)
+	scripts/test-suspend-fallback.sh
+
+.PHONY: test-outage
+test-outage: ## Send a made-up outage: three alerts, one incident, two emails, then a reopened alert (dry run only)
+	scripts/test-outage.sh
+
 .PHONY: test-handler
 test-handler: ## Unit tests for the incident handler (stubbed APIs, no credentials, needs PyYAML)
 	python3 -m unittest tests.test_incident_handler tests.test_handler_remediation tests.test_quarantine tests.test_actions
