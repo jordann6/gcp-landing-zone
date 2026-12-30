@@ -74,6 +74,18 @@ for p in $PROJECTS; do
 		check repositories gcloud artifacts repositories list
 	fi
 	check sql gcloud sql instances list
+	# incident-triage keeps its records in one Firestore database. It costs
+	# nothing inside the free quota, but it holds alert and audit log text, so it
+	# has to go with the session. databases list prints one full resource name per
+	# database and leaves out deleted ones. Listed as sa-terraform, except on the
+	# seed, which is outside its grants.
+	if gcloud services list --enabled --project="$p" --filter='config.name=firestore.googleapis.com' \
+		--format='value(config.name)' 2>/dev/null | grep -q .; then
+		fs_imp="$IMP"
+		[ "$(gcloud projects describe "$p" --format='value(labels.layer)' 2>/dev/null)" = "seed" ] && fs_imp=""
+		# shellcheck disable=SC2086
+		check firestore-databases gcloud firestore databases list $fs_imp
+	fi
 	# Backup and DR vaults enforce retention, so one holding backups survives a
 	# destroy until they age out, and still bills. Listed as sa-terraform because
 	# the operator has no backupdr permissions.

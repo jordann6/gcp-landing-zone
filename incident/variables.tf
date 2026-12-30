@@ -70,3 +70,20 @@ variable "web_min_replicas" {
   type        = number
   default     = 2
 }
+
+variable "enable_triage" {
+  description = "Deploy incident-triage: groups ops alerts into incidents in Firestore and lists recent changes from the audit log. Needs firestore.googleapis.com on the seed (bootstrap) and an image that contains triage.py. Turn on enable_triage_routing in observability/ to send it more than the three runbook alerts."
+  type        = bool
+  default     = false
+}
+
+variable "triage_lookback_minutes" {
+  description = "How far before an alert's start time triage looks for changes."
+  type        = number
+  default     = 45
+
+  validation {
+    condition     = var.triage_lookback_minutes >= 30 && var.triage_lookback_minutes <= 60
+    error_message = "triage_lookback_minutes must be between 30 and 60."
+  }
+}

@@ -12,6 +12,9 @@
 #   Budget        billing budgets -> budget-alerts ---push---> /budget
 #                                                      threshold -> page
 #
+# An optional second service, incident-triage (triage.tf), reads the same ops
+# alerts under its own identity. Everything below describes the handler.
+#
 # Private by construction. Ingress is INTERNAL_ONLY (Pub/Sub push is an allowed
 # internal source), the only invoker is the push identity, and nothing holds
 # allUsers or allAuthenticatedUsers. The service runs in the logging project,
@@ -97,8 +100,8 @@ resource "google_service_account" "incident" {
   depends_on   = [google_project_service.logging]
 }
 
-# Pub/Sub signs its push with this identity. It can invoke the one service and
-# do nothing else.
+# Pub/Sub signs its push with this identity. It can invoke the handler, and
+# incident-triage when that is deployed, and do nothing else.
 resource "google_service_account" "invoker" {
   project      = local.logging_project
   account_id   = "sa-incident-invoker"

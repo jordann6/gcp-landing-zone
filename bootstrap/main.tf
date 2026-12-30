@@ -33,6 +33,7 @@ locals {
     "containeranalysis.googleapis.com",
     "dns.googleapis.com",
     "essentialcontacts.googleapis.com",
+    "firestore.googleapis.com",
     "iam.googleapis.com",
     "iamcredentials.googleapis.com",
     "iap.googleapis.com",

@@ -17,12 +17,27 @@ resource "google_monitoring_notification_channel" "ops" {
 
 # ---- incident runbook channel -----------------------------------------------
 #
-# Two policies also publish to the ops-alerts topic, whose push subscription
+# Three policies also publish to the ops-alerts topic, whose push subscription
 # (incident/) runs the remediation. Off by default: the topic and handler only
 # exist while the incident root is deployed, and it is destroyed after this one.
+#
+# With enable_triage_routing also on, the other lz-ops policies publish there
+# too, so incident-triage can group them. The handler receives them as well and
+# skips any policy it has no runbook for, so this adds no action.
+#
+# The policies in handler_log_policies never publish. They count the handler's
+# own log lines, so routing them back to a service that logs what it receives
+# leaves one loose log filter between an alert and a loop. They also report the
+# platform's own activity, not a service failing. Email still carries them. The
+# SCC finding policy (security.tf) stays out too: it is a security signal, and
+# findings already reach the handler on their own route.
 
 locals {
-  incident_policies = ["gke-node-not-ready", "sql-instance-down", "edge-uptime"]
+  incident_policies    = ["gke-node-not-ready", "sql-instance-down", "edge-uptime"]
+  handler_log_policies = ["budget-threshold", "remediation-applied", "stale-secret"]
+
+  # Empty unless both switches are on.
+  triage_channels = var.enable_triage_routing ? google_monitoring_notification_channel.incident[*].id : []
 }
 
 resource "google_monitoring_notification_channel" "incident" {
@@ -312,7 +327,9 @@ resource "google_monitoring_alert_policy" "threshold" {
 
   notification_channels = concat(
     google_monitoring_notification_channel.ops[*].id,
-    contains(local.incident_policies, each.key) ? google_monitoring_notification_channel.incident[*].id : [],
+    contains(local.incident_policies, each.key) ? google_monitoring_notification_channel.incident[*].id : (
+      contains(local.handler_log_policies, each.key) ? [] : local.triage_channels
+    ),
   )
 
   documentation {
@@ -346,7 +363,10 @@ resource "google_monitoring_alert_policy" "mgmt_uptime" {
     }
   }
 
-  notification_channels = google_monitoring_notification_channel.ops[*].id
+  notification_channels = concat(
+    google_monitoring_notification_channel.ops[*].id,
+    local.triage_channels,
+  )
 
   documentation {
     content   = "The management VM stopped reporting uptime. Expected during a teardown, which is why this policy is destroyed first."
