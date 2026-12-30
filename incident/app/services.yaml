@@ -65,6 +65,7 @@ services:
 
   orders-api:
     policies:
+      - { name: lz-ops-orders-api-errors, severity: critical }
       - { name: lz-slo-orders-api-fast-burn, severity: critical }
       - { name: lz-slo-orders-api-slow-burn, severity: warning }
     changes:

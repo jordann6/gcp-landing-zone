@@ -4,7 +4,8 @@
 #   Ops alert     Monitoring channel -> ops-alerts ---push---> /ops
 #                                                      GKE node pool resize,
 #                                                      Cloud SQL failover,
-#                                                      edge web self-heal
+#                                                      edge web self-heal,
+#                                                      orders-api rollback
 #                                                      (levels and approvals:
 #                                                      actions.tf)
 #   Asset change  org asset feed -> asset-changes ---push---> /asset
@@ -77,6 +78,7 @@ resource "google_project_service" "logging" {
     "compute.googleapis.com",
     "container.googleapis.com",
     "firestore.googleapis.com",
+    "monitoring.googleapis.com",
     "sqladmin.googleapis.com",
   ])
 
@@ -400,6 +402,15 @@ resource "google_cloud_run_v2_service" "incident" {
       env {
         name  = "WEB_MIN_REPLICAS"
         value = tostring(var.web_min_replicas)
+      }
+      # The grants for this one are in slo/, next to the service.
+      env {
+        name  = "RELEASE_SERVICE"
+        value = "orders-api"
+      }
+      env {
+        name  = "RELEASE_LOCATION"
+        value = var.region
       }
       env {
         name  = "ACTIONS_PROJECT"

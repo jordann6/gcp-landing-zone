@@ -16,5 +16,6 @@ output "alert_policies" {
   value = merge(
     { for k, p in google_monitoring_alert_policy.threshold : k => p.display_name },
     { for k, p in google_monitoring_alert_policy.mgmt_uptime : k => p.display_name },
+    { for p in google_monitoring_alert_policy.orders_errors : "orders-api-errors" => p.display_name },
   )
 }

@@ -21,8 +21,18 @@ locals {
   gov     = data.terraform_remote_state.governance.outputs
   wl      = data.terraform_remote_state.workload.outputs
   project = local.gov.app_projects["app-${var.env}"].project_id
-  deploy  = var.image != ""
   service = "orders-api"
+
+  # image.auto.tfvars outlives a teardown, and the next session has a new app
+  # project. An image from anywhere but this repository counts as not built yet.
+  deploy = startswith(var.image, "${local.wl.apps_repository}/")
+}
+
+check "image_is_from_this_repository" {
+  assert {
+    condition     = var.image == "" || local.deploy
+    error_message = "The image is not from this session's repository, so no service is deployed. Run make build-orders, then make deploy-slo."
+  }
 }
 
 resource "google_service_account" "orders" {
@@ -73,8 +83,9 @@ resource "google_cloud_run_v2_service" "orders" {
 
   lifecycle {
     # scripts/test-slo.sh injects the fault with a new revision and restores it;
-    # a re-apply between the two must not fight it.
-    ignore_changes = [template[0].containers[0].env, client, client_version]
+    # a re-apply between the two must not fight it. The same goes for traffic: a
+    # rollback pins it to an earlier release until make resume-orders.
+    ignore_changes = [template[0].containers[0].env, traffic, client, client_version]
   }
 }
 

@@ -71,3 +71,21 @@ variable "enable_triage_routing" {
   type        = bool
   default     = false
 }
+
+variable "enable_orders_alert" {
+  description = "The lz-ops-orders-api-errors alert (routed to the incident handler's release rollback when enable_incident_channel is also true). Needs slo/ deployed."
+  type        = bool
+  default     = false
+}
+
+variable "orders_error_percent" {
+  description = "Share of orders-api requests failing with 5xx over 5 minutes that opens the alert."
+  type        = number
+  default     = 5
+}
+
+variable "orders_min_requests" {
+  description = "Requests in those 5 minutes below which the share means nothing."
+  type        = number
+  default     = 50
+}
