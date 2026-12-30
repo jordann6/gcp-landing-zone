@@ -289,6 +289,38 @@ class QuarantineOutcome(unittest.TestCase):
         self.assertTrue(issubclass(handler.Incomplete, RuntimeError))
         self.assertFalse(issubclass(handler.Incomplete, (handler.Skip, ValueError)))
 
+    def test_the_alert_matches_what_the_handler_logs(self):
+        """The policy reads log fields by name, so a rename here would silence it."""
+        with open(base.os.path.join(base.os.path.dirname(__file__), "..", "observability", "alerts.tf")) as f:
+            (line,) = [x for x in f if x.strip().startswith('"quarantine-incomplete"') and "jsonPayload" in x]
+        c = Cloud()
+        c.fail.add("createSnapshot")
+        self.assertTrue(self.run_on(c)[1])
+        row = [json.loads(x) for x in self.cap.getvalue().splitlines()][-1]
+        self.assertIn(f'jsonPayload.event=\\"{row["event"]}\\"', line)
+
+        class Push(handler.Handler):
+            def __init__(self, raw):
+                self.path, self.headers, self.rfile = "/scc", {"content-length": str(len(raw))}, io.BytesIO(raw)
+
+            def reply(self, code, body):
+                self.code = code
+
+        def down(*a, **k):
+            raise RuntimeError("503")
+
+        handler.call = down
+        data = base.base64.b64encode(json.dumps({"finding": {**FINDING, "resourceName": "//compute.googleapis.com/projects/p/zones/z/instances/i"}}).encode()).decode()
+        saved, handler.config = handler.config, lambda: dict(CFG, app_project="p")
+        try:
+            push = Push(json.dumps({"message": {"data": data}}).encode())
+            push.do_POST()
+        finally:
+            handler.config = saved
+        row = json.loads(self.cap.getvalue().splitlines()[-1])
+        self.assertEqual((push.code, row["event"], row["route"]), (500, "failed", "/scc"))
+        self.assertIn('jsonPayload.event=\\"failed\\" AND jsonPayload.route=\\"/scc\\"', line)
+
     def test_terraform_grants_what_the_code_calls(self):
         tf = (base.os.path.join(base.os.path.dirname(__file__), "..", "incident", "main.tf"))
         with contextlib.closing(open(tf)) as f:

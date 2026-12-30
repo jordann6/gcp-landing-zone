@@ -83,7 +83,10 @@ a compromised handler, which can still edit the project's IAM policy (ADR-0008).
 - `compute/` ignores the account's disabled flag, so an apply there does not turn
   it back on. Re-apply `incident/` after redeploying `compute/`: a new account
   has no grant.
-- `quarantine_incomplete` is a log record. No alert policy reads it yet.
+- `lz-ops-quarantine-incomplete` emails ops when a run is incomplete or breaks
+  before it can report. It needs `enable_incident_channel` and `ops_alert_email`.
+  A guest that ignores suspend trips it on the first run, even if the retry then
+  contains the VM. A request Cloud Run cuts off without a log line does not.
 - Not proven live: suspend on the hardened image, snapshotting a suspended VM,
   and how long a disabled account takes to refuse a copied token.
   `make test-incident` in live mode checks all three.
