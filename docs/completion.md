@@ -195,12 +195,14 @@ What it changed:
 3. **`verify-teardown.sh` failed on projects deleted minutes earlier,** and called
    them clean in the same run without having read them. It now asks for the
    project's state, and never calls a project clean that it could not read.
-4. **Two governance resources needed a second apply:** one org policy
+4. **The alert email looked like every other one.** It arrived as "No severity"
+   among a dozen change notices from the session. That policy is now `CRITICAL`.
+5. **Two governance resources needed a second apply:** one org policy
    (`CONCURRENT_POLICY_CHANGES`) and one PAM entitlement on a new folder. Five
    alert policies needed one too, waiting for their log metrics.
 
-Not proven: the longer waits above, and the fallback to stop, because suspend
-worked both times.
+Not proven: the longer waits above, the severity in a real email, and the
+fallback to stop, because suspend worked both times.
 
 ## Session for the 2026-11-18 additions
 
