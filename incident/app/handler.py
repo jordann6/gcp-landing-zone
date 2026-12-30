@@ -13,7 +13,11 @@ Two routes on one private Cloud Run service:
              a notification. Reads version metadata only, never a value.
   POST /ops  a Cloud Monitoring incident. Maps one policy to one action: GKE
              node-not-ready resizes the node pool by one (bounded), Cloud SQL
-             primary down fails the instance over.
+             primary down fails the instance over. actions.yaml says which of
+             them run alone, which wait for a person, and how often (actions.py).
+  POST /approve  {"id": ...}, sent by make approve. Says only "go and look": the
+             approval is a record that person wrote in the actions database. The
+             handler checks it, reads the live state again, then acts once.
 
   POST /asset  a Cloud Asset Inventory feed change (event remediation). A VPC
              firewall rule admitting 0.0.0.0/0 is disabled; a standing
@@ -44,16 +48,22 @@ import json
 import logging
 import os
 import re
+import secrets
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import google.auth
+import google.auth.exceptions
 from google.auth.transport.requests import AuthorizedSession
+
+import actions
+import store
 
 log = logging.getLogger("incident")
 
-# What a Google API call raises: call()'s own error, or a network failure.
-RETRYABLE = (RuntimeError, OSError)
+# What a Google API call raises: call()'s own error, a network failure, or a
+# token that could not be fetched.
+RETRYABLE = (RuntimeError, OSError, google.auth.exceptions.GoogleAuthError)
 # A second and third name, for a snapshot that ended as FAILED.
 SNAPSHOT_TRIES = ("", "-2", "-3")
 
@@ -64,6 +74,10 @@ OPS_ACTIONS = {
     "lz-ops-sql-instance-down": "sql_failover",
     "lz-ops-edge-uptime": "web_heal",
 }
+
+# An alert older than this no longer describes the present. It can arrive late,
+# because Pub/Sub retries for a day.
+MAX_ALERT_AGE = 1800
 
 PRIMITIVE_ROLES = ("roles/owner", "roles/editor")
 HUMAN_PREFIXES = ("user:", "group:", "domain:")
@@ -103,7 +117,8 @@ def config():
         "web_namespace": os.environ.get("WEB_NAMESPACE", "app"),
         "web_deployment": os.environ.get("WEB_DEPLOYMENT", "web"),
         "web_min_replicas": int(os.environ.get("WEB_MIN_REPLICAS", "2")),
-        "web_heal_cooldown_s": int(os.environ.get("WEB_HEAL_COOLDOWN_SECONDS", "600")),
+        "actions_project": os.environ.get("ACTIONS_PROJECT", ""),
+        "actions_database": os.environ.get("ACTIONS_DATABASE", ""),
     }
 
 
@@ -126,12 +141,25 @@ def call(method, url, **kw):
     return r.json() if r.text else {}
 
 
+def db_call(method, url, **kw):
+    """call() for Firestore: a lost race is its own error, so it is retried."""
+    r = session().request(method, url, timeout=10, **kw)
+    if r.status_code == 409:  # ABORTED or ALREADY_EXISTS
+        raise store.Conflict(url)
+    if r.status_code >= 400:
+        raise RuntimeError(f"{method} {url.split('?')[0]} -> {r.status_code} {r.text[:300]}")
+    return r.json() if r.text else {}
+
+
 def decode(envelope):
     try:
         msg = envelope["message"]
-        return json.loads(base64.b64decode(msg["data"]).decode())
+        payload = json.loads(base64.b64decode(msg["data"]).decode())
     except (KeyError, ValueError, TypeError) as e:
         raise Skip(f"unparseable push envelope: {e}")
+    if not isinstance(payload, dict):
+        raise Skip("message is not a JSON object")
+    return payload
 
 
 def step(cfg, what, fn):
@@ -432,6 +460,15 @@ def quarantine(cfg, finding):
 # ---- ops remediation ----------------------------------------------------------
 
 
+class Plan:
+    """One change, decided from the live state and not made yet. `what` is what
+    a person approves, so it names everything that would make the change wrong
+    if it moved in the meantime."""
+
+    def __init__(self, what, run, **result):
+        self.what, self.run, self.result = what, run, result
+
+
 def gke_resize(cfg, labels):
     cluster = labels.get("cluster_name")
     if cluster and cluster != cfg["gke_cluster"]:
@@ -443,25 +480,21 @@ def gke_resize(cfg, labels):
     cur = call("GET", f"https://container.googleapis.com/v1/{pool}")
     if cur.get("autoscaling", {}).get("enabled"):
         raise Skip("node pool is autoscaled; the autoscaler owns its size")
-    # initialNodeCount is the pool's declared size; the live count is per zone.
+    # initialNodeCount is the size at creation. When the live size cannot be read
+    # this fails and is retried: resizing from the old number could shrink the pool.
     count = int(cur.get("initialNodeCount", 1))
-    # Resize from the live size when the API reports it.
-    try:
-        igs = cur.get("instanceGroupUrls") or []
-        if igs:
-            ig = call("GET", igs[0])
-            count = int(ig.get("targetSize", ig.get("size", count)))
-    except RuntimeError:
-        pass
+    igs = cur.get("instanceGroupUrls") or []
+    if igs:
+        ig = call("GET", igs[0])
+        count = int(ig.get("targetSize", ig.get("size", count)))
     target = min(count + 1, cfg["gke_max_nodes"])
     if target <= count:
         raise Skip(f"node pool already at the cap ({cfg['gke_max_nodes']})")
-    step(
-        cfg,
-        f"resize {cfg['gke_pool']} from {count} to {target}",
+    return Plan(
+        f"resize {cfg['gke_cluster']}/{cfg['gke_pool']} from {count} to {target} nodes",
         lambda: call("POST", f"https://container.googleapis.com/v1/{pool}:setSize", json={"nodeCount": target}),
+        **{"from": count, "to": target},
     )
-    return {"action": "gke_resize", "from": count, "to": target, "dry_run": cfg["dry_run"]}
 
 
 def sql_failover(cfg, labels):
@@ -473,12 +506,14 @@ def sql_failover(cfg, labels):
     if cur.get("settings", {}).get("availabilityType") != "REGIONAL":
         raise Skip("instance is not highly available; there is nothing to fail over to")
     version = cur["settings"]["settingsVersion"]
-    step(
-        {**cfg, "dry_run": cfg["dry_run"] or not cfg["sql_live"]},
-        f"fail over {cfg['sql_instance']}",
+    # Cloud SQL also fails over by itself. Naming the zones voids an approval that
+    # would otherwise send the database back to the zone it just left.
+    zones = f"{cur.get('gceZone', 'unknown zone')} to {cur.get('secondaryGceZone', 'its standby')}"
+    return Plan(
+        f"fail over {cfg['sql_instance']} from {zones}",
         lambda: call("POST", f"{url}/failover", json={"failoverContext": {"settingsVersion": version}}),
+        instance=cfg["sql_instance"],
     )
-    return {"action": "sql_failover", "instance": cfg["sql_instance"], "dry_run": cfg["dry_run"] or not cfg["sql_live"]}
 
 
 # ---- self-heal: the edge uptime check -----------------------------------------
@@ -508,8 +543,11 @@ def web_heal(cfg, labels):
     now = datetime.datetime.now(datetime.timezone.utc)
     if last:
         age = (now - datetime.datetime.fromisoformat(last.replace("Z", "+00:00"))).total_seconds()
-        if age < cfg["web_heal_cooldown_s"]:
-            raise Skip(f"healed {int(age)}s ago; cooldown {cfg['web_heal_cooldown_s']}s")
+        # The same gap the actions database enforces, kept on the Deployment too,
+        # so losing that database does not lose the limit.
+        gap = RULES["actions"].get("web_heal", {}).get("gap_minutes", 10) * 60
+        if age < gap:
+            raise Skip(f"healed {int(age)}s ago; cooldown {gap}s")
     replicas = int(dep.get("spec", {}).get("replicas", 0))
     stamp = now.strftime("%Y-%m-%dT%H:%M:%SZ")
     patch = {"spec": {"template": {"metadata": {"annotations": {"lz.heal/at": stamp}}}}}
@@ -518,12 +556,11 @@ def web_heal(cfg, labels):
         patch["spec"]["replicas"] = cfg["web_min_replicas"]
     else:
         what = f"rolling restart of {ns}/{name} ({replicas} replicas)"
-    step(
-        cfg,
+    return Plan(
         what,
         lambda: kube(cfg, "PATCH", path, data=json.dumps(patch), headers={"Content-Type": "application/merge-patch+json"}),
+        did=what,
     )
-    return {"action": "web_heal", "did": what, "dry_run": cfg["dry_run"]}
 
 
 # ---- event remediation: the asset feed ----------------------------------------
@@ -632,20 +669,166 @@ def budget(cfg, payload):
     return {"action": "budget", "crossed": crossed, **record}
 
 
+PLANS = {"gke_resize": gke_resize, "sql_failover": sql_failover, "web_heal": web_heal}
+
+
+def load_rules():
+    """A broken file must not stop quarantine, so it only removes the levels:
+    with none, every action below is suggest only."""
+    try:
+        return actions.load(os.path.join(os.path.dirname(os.path.abspath(__file__)), "actions.yaml"))
+    except Exception as e:  # noqa: BLE001 (any broken file, same answer)
+        log.error(json.dumps({"event": "action_blocked", "action": "all", "reason": "actions.yaml did not load", "detail": str(e)}))
+        return {"approval_minutes": 30, "actions": {}}
+
+
+RULES = load_rules()
+
+
+def is_dry(cfg, action):
+    """A failover is an outage, so it has a switch of its own as well."""
+    return cfg["dry_run"] or (action == "sql_failover" and not cfg["sql_live"])
+
+
+def level_of(action):
+    return RULES["actions"].get(action, {}).get("level", "suggest")
+
+
+def blocked(action, reason, detail="", incident=None):
+    """Something should have been done and was not. Raises an alert. Its email
+    shows action and reason, so those hold fixed text and request IDs only: a
+    new value counts as a new alert, and detail can hold anyone's words."""
+    log.error(json.dumps({"event": "action_blocked", "action": action, "reason": reason, "detail": str(detail)[:500], "incident_id": incident}))
+
+
+def new_id(action):
+    return f"{action.split('_')[0]}-{secrets.token_hex(4)}"
+
+
+def gate(cfg):
+    return actions.Gate(store.Store(db_call, cfg["actions_project"], cfg["actions_database"]), RULES, int(time.time()))
+
+
 def ops(cfg, payload):
     inc = payload.get("incident") or {}
-    if inc.get("state") != "open":
-        raise Skip(f"incident state {inc.get('state')!r}; only open incidents act")
-    policy = inc.get("policy_name", "")
-    action = OPS_ACTIONS.get(policy)
+    policy, incident = inc.get("policy_name", ""), inc.get("incident_id")
+    action, state = OPS_ACTIONS.get(policy), inc.get("state")
     if not action:
         raise Skip(f"no remediation mapped to policy {policy!r}")
     needs = "sql_instance" if action == "sql_failover" else "gke_cluster"
     if not cfg[needs]:
         raise Skip(f"{action}: workload/ is not deployed, so there is nothing to act on")
-    labels = (inc.get("resource") or {}).get("labels") or {}
-    out = {"gke_resize": gke_resize, "sql_failover": sql_failover, "web_heal": web_heal}[action](cfg, labels)
-    return {**out, "incident_id": inc.get("incident_id")}
+    level, dry, limited = level_of(action), is_dry(cfg, action), bool(cfg.get("actions_database"))
+
+    if state == "closed" and incident and limited and not dry:
+        cancelled = gate(cfg).close(incident)
+        raise Skip("incident closed" + (f"; request {cancelled} cancelled" if cancelled else "; nothing was waiting on it"))
+    if state != "open":
+        raise Skip(f"incident state {state!r}; only open incidents act")
+
+    plan = PLANS[action](cfg, (inc.get("resource") or {}).get("labels") or {})
+    out = {"action": action, "level": level, **plan.result, "dry_run": dry, "incident_id": incident}
+    if dry:
+        step({"dry_run": True}, plan.what, plan.run)
+        return {**out, "decision": "dry_run"}
+    if level == "suggest":
+        log.warning(json.dumps({"event": "suggest", "action": action, "would": plan.what, "incident_id": incident}))
+        return {**out, "decision": "suggest"}
+
+    if not incident:
+        raise Skip("no incident id, so a repeat delivery could not be told apart")
+    opened = inc.get("started_at")
+    if isinstance(opened, (int, float)) and time.time() - opened > MAX_ALERT_AGE:
+        blocked(action, "the alert was too old to act on", f"{int(time.time() - opened)}s", incident)
+        raise Skip("alert too old to act on")
+    if not limited:
+        blocked(action, "no actions database is configured", incident=incident)
+        raise Skip("no actions database, so no limits could be enforced")
+
+    try:
+        got = gate(cfg).decide(action, incident, plan.what, new_id(action))
+    except RETRYABLE as e:
+        blocked(action, "the actions database did not answer", e, incident)
+        raise
+    if got["decision"] == "wait":
+        ask(cfg, got["request"], incident)
+        return {**out, "decision": "waiting", "request": got["request"]["id"]}
+    if got["decision"] != "run":
+        why = {"closed": "the alert already closed", "duplicate": "already handled this alert"}
+        raise Skip(why.get(got["decision"]) or f"{action} ran too recently, {got['seconds']}s left")
+    try:
+        step(cfg, plan.what, plan.run)
+    except RETRYABLE:
+        gate(cfg).finish(incident, ok=False)
+        raise
+    gate(cfg).finish(incident, ok=True)
+    return {**out, "decision": "ran"}
+
+
+def ask(cfg, req, incident):
+    """Log the request once. observability/ turns the entry into an email."""
+    if req["notified"]:
+        return
+    log.error(
+        json.dumps(
+            {
+                "event": "approval_needed",
+                "request": req["id"],
+                "action": req["action"],
+                "what": req["what"],
+                "reason": req["reason"],
+                "expires": actions.iso(req["expires"]),
+                "incident_id": incident,
+            }
+        )
+    )
+    gate(cfg).notified(req["id"])
+
+
+def approve(cfg, payload):
+    rid = payload.get("id")
+    if not isinstance(rid, str) or not actions.ID_RE.fullmatch(rid):
+        raise Skip("not a request id")
+    if not cfg.get("actions_database"):
+        raise Skip("no actions database is configured")
+    try:
+        req = gate(cfg).approved(rid)
+        action, what = req["action"], req["what"]
+        if req["state"] == "unknown":
+            blocked(action, f"approved request {rid} started and never reported a result", what)
+            raise Skip("result unknown")
+        if action not in PLANS or level_of(action) == "suggest":
+            raise actions.Refused(f"{action} is not an action this handler runs")
+        # Not consumed: turn the switch on inside the time limit and approve again.
+        if is_dry(cfg, action):
+            raise actions.Refused("the handler is in dry run")
+        try:
+            plan = PLANS[action](cfg, {})
+        except Skip as s:
+            gate(cfg).settle(rid, "void", f"nothing to do any more: {s}")
+            raise actions.Refused(f"nothing to do any more: {s}") from s
+        if req["state"] == "expired" or plan.what != what:
+            why = "the last request expired" if req["state"] == "expired" else "things changed since the last request"
+            fresh = gate(cfg).renew(rid, plan.what, why, new_id(action))
+            ask(cfg, fresh, fresh["incidents"][0])
+            raise actions.Refused(f"{why}. New request: {fresh['id']}")
+        gate(cfg).claim(rid)
+    except actions.Refused as e:
+        raise Skip(f"{rid}: {e}") from e
+    except RETRYABLE as e:
+        blocked(rid.split("-")[0], f"approved request {rid} could not be checked yet, retrying", e)
+        raise
+
+    out = {"action": action, "request": rid, **plan.result, "dry_run": False}
+    try:
+        step(cfg, what, plan.run)
+    except RETRYABLE as e:
+        # Never retried: after a timeout nobody knows whether it happened.
+        blocked(action, f"approved request {rid} failed", e)
+        gate(cfg).settle(rid, "failed", str(e))
+        return {**out, "decision": "failed"}
+    gate(cfg).settle(rid, "started", "Google accepted the change")
+    return {**out, "decision": "ran"}
 
 
 def scc(cfg, payload):
@@ -687,6 +870,7 @@ def secret_age(cfg, payload):
 ROUTES = {
     "/scc": (scc, True),
     "/ops": (ops, True),
+    "/approve": (approve, True),
     "/secret-age": (secret_age, False),
     "/asset": (asset_change, True),
     "/budget": (budget, True),
@@ -712,13 +896,16 @@ class Handler(BaseHTTPRequestHandler):
         try:
             n = int(self.headers.get("content-length", "0"))
             fn, enveloped = route
+            payload = None
             body = json.loads(self.rfile.read(n) or b"{}")
             payload = decode(body) if enveloped else body
             result = fn(config(), payload)
             log.warning(json.dumps({"event": "handled", "route": self.path, **result}))
             self.reply(200, result)
         except Skip as s:
-            log.warning(json.dumps({"event": "skipped", "route": self.path, "reason": str(s)}))
+            inc = payload.get("incident") if isinstance(payload, dict) else None
+            which = {"incident_id": inc.get("incident_id")} if isinstance(inc, dict) else {}
+            log.warning(json.dumps({"event": "skipped", "route": self.path, "reason": str(s), **which}))
             self.reply(200, {"skipped": str(s)})
         except ValueError as e:
             log.warning(json.dumps({"event": "skipped", "route": self.path, "reason": f"bad json: {e}"}))

@@ -44,3 +44,12 @@ output "triage" {
     database        = google_firestore_database.incidents["triage"].name
   } : null
 }
+
+output "actions" {
+  description = "Where approvals live, for scripts/approve.sh."
+  value = {
+    project  = local.logging_project
+    database = google_firestore_database.actions.name
+    topic    = google_pubsub_topic.approvals.name
+  }
+}

@@ -90,7 +90,8 @@ resource "google_logging_log_view_iam_member" "triage" {
 # ---- what it may write: incident records --------------------------------------
 #
 # The free quota (1 GiB, 50,000 reads and 20,000 writes a day) covers one
-# database per project, and this is the only one here. TTL deletes are billed
+# database per project, the first one created. The handler's own database
+# (actions.tf) usually is, so this one may bill per operation. TTL deletes are billed
 # from the first one, so there is no TTL policy: the records go when the
 # database does, at the end of the session. Point-in-time recovery and backups
 # are off for the same reason.

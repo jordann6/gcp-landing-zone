@@ -124,6 +124,11 @@ live the same day and destroyed: a VM contained with its memory kept, a copied
 token refused, and a deliberately broken run that reported PARTIAL, opened its
 alert and recovered. The longer waits added afterwards have local tests only.
 
+Also 2026-12-30: each handler action has a level and a cooldown. The web
+self-heal runs alone up to three times an hour, a node pool resize or Cloud SQL
+failover waits for `make approve ID=...`, and security actions stay automatic
+([ADR-0012](docs/adr/0012-action-levels-and-approvals.md)). Local tests only.
+
 Added 2026-12-29: incident triage, a second Cloud Run service in `incident/`
 that groups related ops alerts into one incident and lists recent changes as
 suspects ([ADR-0010](docs/adr/0010-incident-triage-as-a-separate-service.md)).

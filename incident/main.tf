@@ -5,6 +5,8 @@
 #                                                      GKE node pool resize,
 #                                                      Cloud SQL failover,
 #                                                      edge web self-heal
+#                                                      (levels and approvals:
+#                                                      actions.tf)
 #   Asset change  org asset feed -> asset-changes ---push---> /asset
 #                                                      disable a 0.0.0.0/0
 #                                                      firewall rule, strip a
@@ -74,6 +76,7 @@ resource "google_project_service" "logging" {
     "cloudresourcemanager.googleapis.com",
     "compute.googleapis.com",
     "container.googleapis.com",
+    "firestore.googleapis.com",
     "sqladmin.googleapis.com",
   ])
 
@@ -398,10 +401,19 @@ resource "google_cloud_run_v2_service" "incident" {
         name  = "WEB_MIN_REPLICAS"
         value = tostring(var.web_min_replicas)
       }
+      env {
+        name  = "ACTIONS_PROJECT"
+        value = local.logging_project
+      }
+      env {
+        name  = "ACTIONS_DATABASE"
+        value = google_firestore_database.actions.name
+      }
     }
   }
 
   depends_on = [
+    google_project_iam_member.action_store,
     google_project_iam_member.incident,
     google_project_iam_member.remediate,
     google_service_account_iam_member.disable_vm_sa,
@@ -425,10 +437,11 @@ resource "google_cloud_run_v2_service_iam_member" "invoker" {
 
 locals {
   routes = {
-    scc    = { topic = local.gov.findings_topic, path = "/scc" }
-    ops    = { topic = google_pubsub_topic.ops_alerts.id, path = "/ops" }
-    asset  = { topic = local.gov.asset_history.topic, path = "/asset" }
-    budget = { topic = local.gov.budget_topic, path = "/budget" }
+    scc     = { topic = local.gov.findings_topic, path = "/scc" }
+    ops     = { topic = google_pubsub_topic.ops_alerts.id, path = "/ops" }
+    asset   = { topic = local.gov.asset_history.topic, path = "/asset" }
+    budget  = { topic = local.gov.budget_topic, path = "/budget" }
+    approve = { topic = google_pubsub_topic.approvals.id, path = "/approve" }
   }
 }
 

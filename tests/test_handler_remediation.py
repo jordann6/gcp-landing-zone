@@ -6,6 +6,7 @@ import json
 import unittest
 
 from tests import test_incident_handler as base  # installs the google.auth stubs
+from tests.fake_firestore import FakeFirestore
 
 handler = base.handler
 CFG = dict(
@@ -14,7 +15,8 @@ CFG = dict(
     web_namespace="app",
     web_deployment="web",
     web_min_replicas=2,
-    web_heal_cooldown_s=600,
+    actions_project="log",
+    actions_database="incident-actions",
 )
 
 
@@ -125,12 +127,12 @@ class WebHeal(unittest.TestCase):
                 return self.CLUSTER
             return dep if method == "GET" else {}
 
-        orig = handler.call
-        handler.call = rec
+        orig = handler.call, handler.db_call
+        handler.call, handler.db_call = rec, FakeFirestore(handler.store)
         try:
-            out = handler.ops(dict(cfg or CFG, dry_run=False), {"incident": {"state": "open", "policy_name": "lz-ops-edge-uptime", "resource": {"labels": {}}}})
+            out = handler.ops(dict(cfg or CFG, dry_run=False), {"incident": {"incident_id": "i", "state": "open", "policy_name": "lz-ops-edge-uptime", "resource": {"labels": {}}}})
         finally:
-            handler.call = orig
+            handler.call, handler.db_call = orig
         return out, calls
 
     def test_scaled_to_zero_is_scaled_back(self):
