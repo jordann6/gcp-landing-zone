@@ -159,10 +159,14 @@ def eligible(cfg, inst):
 
 
 HALTED = ("SUSPENDED", "TERMINATED")
-# Cloud Run ends the request at 300 seconds. Work stops at the first limit and
-# the final check at the second, so the outcome is always reported.
-ACT_SECONDS = 200
-REPORT_SECONDS = 280
+# Cloud Run ends the request at 580 seconds (incident/main.tf). Work stops at the
+# first limit and the final check at the second, so the outcome is always reported.
+ACT_SECONDS = 480
+REPORT_SECONDS = 560
+# Google gives the guest three minutes to answer a suspend, then fails the
+# operation. The hardened image has taken two and a half. Waiting past Google's
+# limit lets one run see the failure and stop the VM instead.
+SUSPEND_SECONDS = 200
 CALL_SECONDS = 10
 POLL_SECONDS = 3
 
@@ -279,10 +283,10 @@ class Quarantine:
     def halt(self):
         """Suspend keeps memory. Stop is the fallback, and loses it.
 
-        Google gives the guest three minutes to answer a suspend before it gives
-        up, longer than one run can wait. So the quarantine label, written just
-        before the first suspend, carries the decision to the retry: a VM that is
-        labeled and still running did not suspend, and is stopped."""
+        One run normally sees a suspend through, or sees it fail and stops the VM.
+        If the run is cut short, the quarantine label, written just before the
+        first suspend, carries the decision to the retry: a VM that is labeled and
+        still running did not suspend, and is stopped."""
         name, now = self.t["name"], self.inst.get("status")
         tried = (self.inst.get("labels") or {}).get("quarantine") == "true"
         if now in HALTED:
@@ -291,7 +295,7 @@ class Quarantine:
             self.attempt("suspend", f"suspend {name} (keeps memory)", None)
             return
         if now not in ("SUSPENDING", "STOPPING") and not tried:
-            if self.attempt("suspend", f"suspend {name} (keeps memory)", lambda: self.finish(self.call("POST", f"{self.vm}/suspend"), 100)):
+            if self.attempt("suspend", f"suspend {name} (keeps memory)", lambda: self.finish(self.call("POST", f"{self.vm}/suspend"), SUSPEND_SECONDS)):
                 return
         seen = {"status": None}
 
@@ -329,7 +333,7 @@ class Quarantine:
                 continue
             if now is None:
                 body = {"name": name, "labels": {"quarantine": "true", "source-instance": self.t["name"]}}
-                self.finish(self.call("POST", f"{self.compute}/zones/{self.t['zone']}/disks/{disk}/createSnapshot", json=body), 60)
+                self.finish(self.call("POST", f"{self.compute}/zones/{self.t['zone']}/disks/{disk}/createSnapshot", json=body), 120)
             if not self.until(lambda: self.snapshot_status(name) == "READY", 60):
                 raise RuntimeError(f"snapshot {name} is not ready yet")
             return
@@ -337,11 +341,12 @@ class Quarantine:
 
     # -- the final check: what is true now, whatever the steps said
 
-    def confirm(self, check, reason):
+    def confirm(self, check, reason, failed=None):
+        """failed is the step's own error. It explains more than a failed look."""
         try:
             return {"ok": True} if check() else {"ok": False, "reason": reason}
         except Exception as e:  # noqa: BLE001 (not being able to look is not a yes)
-            return {"ok": False, "reason": f"could not check: {str(e)[:200]}"}
+            return {"ok": False, "reason": failed or f"could not check: {str(e)[:200]}"}
 
     def verify(self):
         why, seen = self.errors, {}
@@ -350,15 +355,15 @@ class Quarantine:
             seen["status"] = self.status()
             return seen["status"] in HALTED
 
-        checks = {"halted": self.confirm(halted, why.get("stop", why.get("suspend", "the VM is still running")))}
+        checks = {"halted": self.confirm(halted, why.get("stop", why.get("suspend", "the VM is still running")), why.get("stop", why.get("suspend")))}
         checks["halted"]["status"] = seen.get("status") or "unknown"
-        checks["network"] = self.confirm(self.tagged, why.get("tag", "the quarantine tag is not bound"))
+        checks["network"] = self.confirm(self.tagged, why.get("tag", "the quarantine tag is not bound"), why.get("tag"))
         if not self.sa:
             checks["identity"] = {"ok": False, "reason": "no service account is attached or configured; earlier tokens may still work"}
         elif self.sa != self.cfg.get("quarantine_sa"):
             checks["identity"] = {"ok": False, "reason": f"{self.sa} is not the account quarantine may disable; its tokens still work"}
         else:
-            checks["identity"] = self.confirm(self.disabled, why.get("disable-sa", "the service account is not disabled"))
+            checks["identity"] = self.confirm(self.disabled, why.get("disable-sa", "the service account is not disabled"), why.get("disable-sa"))
         good = [c["ok"] for c in checks.values()]
         outcome = "CONTAINED" if all(good) else "PARTIAL" if any(good) else "FAILED"
 

@@ -36,6 +36,7 @@ fi
 
 for p in $PROJECTS; do
 	found=""
+	unread=""
 	check() {
 		local what="$1"
 		shift
@@ -43,7 +44,7 @@ for p in $PROJECTS; do
 		if names="$("$@" --project="$p" --format='value(name)' 2>/dev/null)"; then
 			n="$(printf '%s\n' "$names" | sed '/^$/d' | wc -l | tr -d ' ')"
 		else
-			bad "$p $what inventory unavailable"
+			unread="$unread $what"
 			return
 		fi
 		[ "${n:-0}" != "0" ] && found="$found $what=$n"
@@ -98,7 +99,18 @@ for p in $PROJECTS; do
 		# shellcheck disable=SC2086
 		check backup-vaults gcloud backup-dr backup-vaults list --location=- $vault_imp
 	fi
-	[ -z "$found" ] && ok "$p clean" || bad "$p still has:$found"
+	# The project list lags a delete by minutes, so a project the destroy has just
+	# removed can still be on it, and its APIs refuse to answer. Ask for its state.
+	if [ -n "$unread" ] && [ "$(gcloud projects describe "$p" --format='value(lifecycleState)' 2>/dev/null)" = "DELETE_REQUESTED" ]; then
+		ok "$p is being deleted; nothing in it bills"
+		continue
+	fi
+	[ -n "$unread" ] && bad "$p could not be fully checked:$unread"
+	if [ -n "$found" ]; then
+		bad "$p still has:$found"
+	elif [ -z "$unread" ]; then
+		ok "$p clean"
+	fi
 done
 
 section "Org-level"

@@ -54,7 +54,7 @@ if OUT="$(wait_log "jsonPayload.finding=\"$FID\" AND (jsonPayload.event=\"quaran
 	fi
 	[ "$(jq -r .outcome <<<"$OUT")" = "PARTIAL" ] && ok "handler reports PARTIAL" || bad "outcome is $(jq -r .outcome <<<"$OUT"), want PARTIAL"
 	jq -e '.containment | .network.ok and .halted.ok' <<<"$OUT" >/dev/null && ok "the VM was still tagged and halted" || bad "tag or halt is missing" "$(jq -c .containment <<<"$OUT")"
-	jq -e '.containment.identity.ok == false' <<<"$OUT" >/dev/null && ok "it names the account: $(jq -r .containment.identity.reason <<<"$OUT" | cut -c1-120)" || bad "identity is not reported as open"
+	jq -e '.containment.identity.ok == false' <<<"$OUT" >/dev/null && ok "it names the account: $(jq -r .containment.identity.reason <<<"$OUT" | tr -s '\n ' ' ' | grep -o "Permission [^ ]* denied" || jq -r .containment.identity.reason <<<"$OUT" | tr -s '\n ' ' ' | cut -c1-120)" || bad "identity is not reported as open"
 else
 	bad "no quarantine result for $FID within ${POLL_SECONDS}s"
 fi

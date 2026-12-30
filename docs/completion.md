@@ -169,6 +169,41 @@ the seed project is ACTIVE, and Google's default org policies survived. The two
 projects unlinked for the project cap were relinked to billing. Standing
 footprint: the seed project, state bucket, and the FinOps datasets and views.
 
+## Proof, 2026-12-30: quarantine in the ADR-0011 order
+
+Deployed without `workload/`, proven, and destroyed the same day.
+
+| Proof | Result |
+|---|---|
+| `make test-incident`, dry run | 13 passed, 0 failed, 1 skipped (GKE and Cloud SQL runbooks, not deployed) |
+| `make test-incident`, live | 26 passed, 0 failed, 1 skipped. Tag, account disable and label requested within 4s of each other; suspend took 2m29s with memory kept; the suspended VM's disk was snapshotted; restored by resume |
+| Copied token | Worked before the quarantine, refused with HTTP 401 before its own expiry. First checked about 4 minutes after the disable, so the exact delay is not known |
+| Open connection | A connection on the probe VM, opened before the tag, still worked after it. New connections were cut |
+| `make test-quarantine-alert` | 16 passed, 0 failed. PARTIAL with the tag and halt confirmed and the account named; `lz-ops-quarantine-incomplete` opened; the retry reached CONTAINED after the permission came back, with no new finding |
+| Alert delay | 3m12s and 3m27s from the first incomplete run to the open alert |
+| Alert email | The alert from the broken run reached the ops inbox, confirmed by hand because Monitoring keeps no record of a sent email |
+| Teardown | 343 resources destroyed, then `verify-teardown.sh` 14 passed, 0 failed |
+
+What it changed:
+
+1. **The handler gave up on suspend too early.** It waited 100 seconds and both
+   suspends took longer. The snapshot then ran out of time too, so the first live
+   run was contained but incomplete, opened the alert, and finished on its retry.
+   One run now has time for all of it.
+2. **PARTIAL gave the wrong reason.** With both permissions gone it said "could
+   not check". It now gives the error from the step that failed.
+3. **`verify-teardown.sh` failed on projects deleted minutes earlier,** and called
+   them clean in the same run without having read them. It now asks for the
+   project's state, and never calls a project clean that it could not read.
+4. **The alert email looked like every other one.** It arrived as "No severity"
+   among a dozen change notices from the session. That policy is now `CRITICAL`.
+5. **Two governance resources needed a second apply:** one org policy
+   (`CONCURRENT_POLICY_CHANGES`) and one PAM entitlement on a new folder. Five
+   alert policies needed one too, waiting for their log metrics.
+
+Not proven: the longer waits above, the severity in a real email, and the
+fallback to stop, because suspend worked both times.
+
 ## Session for the 2026-11-18 additions
 
 After the session above through `deploy-observability`, in this order. Every

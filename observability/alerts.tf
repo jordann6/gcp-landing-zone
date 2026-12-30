@@ -36,6 +36,10 @@ locals {
   incident_policies    = ["gke-node-not-ready", "sql-instance-down", "edge-uptime"]
   handler_log_policies = ["budget-threshold", "quarantine-incomplete", "remediation-applied", "stale-secret"]
 
+  # Shown in the email subject, so a VM that may not be contained stands out from
+  # routine change notices. Policies not listed here carry no severity.
+  severities = { "quarantine-incomplete" = "CRITICAL" }
+
   # Empty unless both switches are on.
   triage_channels = var.enable_triage_routing ? google_monitoring_notification_channel.incident[*].id : []
 }
@@ -315,6 +319,7 @@ resource "google_monitoring_alert_policy" "threshold" {
   project      = local.logging_project
   display_name = "lz-ops-${each.key}"
   combiner     = "OR"
+  severity     = lookup(local.severities, each.key, null)
 
   conditions {
     display_name = each.value.description
