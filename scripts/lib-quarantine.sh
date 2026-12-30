@@ -3,7 +3,8 @@
 # to send a finding, and how to put the VM back. Source after lib.sh.
 # shellcheck disable=SC2034
 
-POLL_SECONDS="${POLL_SECONDS:-420}"
+# Longer than one handler run, which ends at 580 seconds.
+POLL_SECONDS="${POLL_SECONDS:-660}"
 H="$(tfjson incident handler)"
 if [ -z "$H" ] || [ "$H" = "null" ]; then
 	echo "incident/ has no handler output; run make build-incident then make deploy-incident" >&2

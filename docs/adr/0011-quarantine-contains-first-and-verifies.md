@@ -37,8 +37,11 @@ one failed.
 
 A guest has three minutes to answer a suspend
 ([Google](https://cloud.google.com/compute/docs/troubleshooting/troubleshooting-suspend-resume)),
-longer than one request can wait. The VM is labeled `quarantine=true` just before
-the suspend, and a retry that finds it labeled and still running stops it.
+and the hardened image took two and a half live. The handler waits 200 seconds, so
+one run sees the suspend succeed, or sees it fail and stops the VM. The service
+allows 580 seconds and Pub/Sub 600, its maximum. If a run is still cut short, the
+VM was labeled `quarantine=true` just before the suspend, and a retry that finds
+it labeled and still running stops it.
 
 Last, read the state back from the APIs and report on containment only:
 
@@ -78,18 +81,20 @@ a compromised handler, which can still edit the project's IAM policy (ADR-0008).
   hand in that time is quarantined again. Seek the `incident-scc` subscription to
   now first, and remove the `quarantine` label, or the next quarantine goes
   straight to stop and loses the memory.
-- If the guest ignores suspend, the VM keeps running for a few minutes until the
-  retry stops it. The tag and the disabled account are already in place.
+- If the guest ignores suspend, the VM keeps running for about three minutes
+  before it is stopped. The tag and the disabled account are already in place.
 - `compute/` ignores the account's disabled flag, so an apply there does not turn
   it back on. Re-apply `incident/` after redeploying `compute/`: a new account
   has no grant.
 - `lz-ops-quarantine-incomplete` emails ops when a run is incomplete or breaks
   before it can report. It needs `enable_incident_channel` and `ops_alert_email`.
-  A guest that ignores suspend trips it on the first run, even if the retry then
-  contains the VM. A request Cloud Run cuts off without a log line does not.
-- Not proven live: suspend on the hardened image, snapshotting a suspended VM,
-  and how long a disabled account takes to refuse a copied token.
-  `make test-incident` in live mode checks all three. `make test-quarantine-alert`
-  checks the alert and the retry.
+  It opened 3 to 3.5 minutes after the first incomplete run in both live runs.
+  A request Cloud Run cuts off without a log line does not trip it.
+- Proven live on 2026-12-30 ([completion.md](../completion.md)): suspend on the
+  hardened image, a snapshot of the suspended VM, a copied token refused, and the
+  PARTIAL report, alert and recovery. That run waited only 100 seconds for
+  suspend, which it exceeded both times, so the longer waits came after it.
+- Not proven live: the longer waits, and the fallback to stop, because suspend
+  worked both times.
 - Revisit if quarantine covers more than the management VM. An account shared by
   several machines cannot be disabled without taking all of them down.

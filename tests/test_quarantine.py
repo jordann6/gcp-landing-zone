@@ -171,7 +171,7 @@ class QuarantineOutcome(unittest.TestCase):
         c.hang = {"tagBindings", "disable", "suspend", "stop"}
         out, retried = self.run_on(c)
         self.assertEqual((out["outcome"], retried), ("FAILED", True))
-        self.assertLess(self.clock.now, 300)
+        self.assertLess(self.clock.now, 580)
 
     def test_unable_to_look_is_not_a_yes(self):
         c = Cloud()
@@ -201,23 +201,78 @@ class QuarantineOutcome(unittest.TestCase):
         out, _ = self.run_on(Cloud(sa=None), dict(CFG, quarantine_sa=""))
         self.assertEqual((out["outcome"], out["containment"]["identity"]["ok"]), ("PARTIAL", False))
 
-    def test_guest_that_ignores_suspend_is_stopped_by_the_retry(self):
+    def test_slow_suspend_finishes_in_one_run(self):
+        """149 seconds is what the hardened image took live."""
+        c = Cloud()
+        orig = c.op
+
+        def slow(what, effect):
+            if what != "suspend":
+                return orig(what, effect)
+            c.done_at = (self.clock.now + 149, effect)
+            c.vm["status"] = "SUSPENDING"
+            c.ops["op-s"] = {"name": "op-s", "status": "RUNNING"}
+            return dict(c.ops["op-s"])
+
+        def tick(method, url, **kw):
+            if getattr(c, "done_at", None) and self.clock.now >= c.done_at[0]:
+                c.done_at[1]()
+                c.ops["op-s"]["status"], c.done_at = "DONE", None
+            return c(method, url, **kw)
+
+        c.op = slow
+        handler.call, c.clock = tick, self.clock
+        out = handler.scc(CFG, {"finding": FINDING})
+        self.assertEqual((out["outcome"], out["evidence"]["memory"], out["evidence"]["disks"]), ("CONTAINED", "kept", "complete"))
+        self.assertNotIn("quarantine_step_failed", self.cap.getvalue())  # nothing to page about
+
+    def test_guest_that_ignores_suspend_is_stopped_in_the_same_run(self):
         c = Cloud()
         c.guest_timeout = 180
         out, retried = self.run_on(c)
-        self.assertEqual((out["outcome"], retried, c.vm["status"]), ("PARTIAL", True, "SUSPENDING"))
-        self.assertNotIn("stop", c.writes)
-        self.clock.now = max(self.clock.now, 200)
-        out, retried = self.run_on(c)
         self.assertEqual((out["outcome"], out["evidence"]["memory"], retried), ("CONTAINED", "lost", False))
         self.assertEqual((c.writes.count("suspend"), c.writes.count("stop")), (1, 1))
+        self.assertLess(self.clock.now, 580)
+
+    def test_run_cut_short_after_suspend_is_finished_by_the_retry(self):
+        c = Cloud()
+        c.vm["labels"]["quarantine"] = "true"  # labeled, still running: suspend was tried
+        out, retried = self.run_on(c)
+        self.assertEqual((out["outcome"], out["evidence"]["memory"], retried), ("CONTAINED", "lost", False))
+        self.assertNotIn("suspend", c.writes)
+
+    def test_denied_step_names_the_denial_when_the_check_is_denied_too(self):
+        c = Cloud()
+        real = c.__call__
+
+        def deny(method, url, **kw):
+            if "/serviceAccounts/" in url:
+                raise RuntimeError("Permission 'iam.serviceAccounts.disable' denied" if method == "POST" else "Permission 'iam.serviceAccounts.get' denied")
+            return real(method, url, **kw)
+
+        c.clock, handler.call = self.clock, deny
+        with self.assertRaises(handler.Incomplete):
+            handler.scc(CFG, {"finding": FINDING})
+        row = [json.loads(x) for x in self.cap.getvalue().splitlines()][-1]
+        self.assertEqual(row["outcome"], "PARTIAL")
+        self.assertIn("serviceAccounts.disable' denied", row["containment"]["identity"]["reason"])
+
+    def test_handler_budget_fits_the_deployed_timeouts(self):
+        with open(base.os.path.join(base.os.path.dirname(__file__), "..", "incident", "main.tf")) as f:
+            tf = f.read()
+        timeout = int(tf.split('timeout         = "')[1].split("s")[0])
+        ack = int(tf.split("ack_deadline_seconds       = ")[1].split()[0])
+        self.assertLess(handler.ACT_SECONDS, handler.REPORT_SECONDS)
+        self.assertLessEqual(handler.REPORT_SECONDS + handler.CALL_SECONDS, timeout)
+        self.assertLess(timeout, ack)
+        self.assertLessEqual(ack, 600)  # Pub/Sub's maximum
 
     def test_slow_apis_do_not_delay_the_halt_or_the_report(self):
         c = Cloud()
         c.slow = {"tagBindings": 55, "/serviceAccounts/": 55}
         out, retried = self.run_on(c)
         self.assertLessEqual(c.when["suspend"], 30)
-        self.assertLess(self.clock.now, 300)
+        self.assertLess(self.clock.now, 580)
         self.assertEqual((out["outcome"], c.vm["status"], retried), ("PARTIAL", "SUSPENDED", True))
 
     def test_everything_slow_still_reports_in_time(self):
@@ -226,7 +281,7 @@ class QuarantineOutcome(unittest.TestCase):
         c.vm["disks"] = [{"source": f"https://x/disks/d{i}"} for i in range(4)]
         out, _ = self.run_on(c)
         self.assertEqual(out["outcome"], "PARTIAL")
-        self.assertLess(self.clock.now, 300)
+        self.assertLess(self.clock.now, 580)
 
     def test_one_failed_poll_does_not_cost_the_memory(self):
         c = Cloud()

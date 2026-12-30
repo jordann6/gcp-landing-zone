@@ -320,7 +320,7 @@ resource "google_cloud_run_v2_service" "incident" {
 
   template {
     service_account = google_service_account.incident.email
-    timeout         = "300s"
+    timeout         = "580s" # under the ack deadline below; app/handler.py budgets against it
 
     # One instance at a time: a quarantine must not race itself on redelivery.
     scaling {
@@ -440,7 +440,9 @@ resource "google_pubsub_subscription" "incident" {
   topic   = each.value.topic
 
   # A quarantine suspends a VM and waits for its snapshots, which can take minutes.
-  ack_deadline_seconds       = 300
+  # 600 is the most Pub/Sub allows, and longer than the service's own timeout, so
+  # a message is never redelivered while its first run is still working.
+  ack_deadline_seconds       = 600
   message_retention_duration = "86400s"
 
   expiration_policy {
