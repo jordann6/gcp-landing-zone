@@ -39,7 +39,7 @@ import changes
 import servicemap
 import store
 import summary
-from changes import clean, iso, obj
+from changes import EMAIL_SUSPECTS, clean, iso, obj
 from handler import SCOPES, Handler, Skip, decode
 
 log = logging.getLogger("triage")
@@ -57,11 +57,11 @@ BOARD_MAX = 500
 INCIDENT_MAX = 500
 NOTICE_ALERTS = 50
 # What one email shows. A label extracted from a log entry holds 1024 characters.
-EMAIL_SUSPECTS = 3
 EMAIL_CHARS = 900
-# The service has 60 seconds. A summary not begun by now is skipped, so a slow
-# change lookup cannot push the email past the limit.
-SUMMARY_LATEST = 30
+# Seconds. The service has 60, counted from the start of the request. The summary
+# must be done by 40, is skipped with under 3 left, and gets 5 more to be saved,
+# which leaves room to write the notice.
+SUMMARY_DONE_BY, SUMMARY_MIN, SUMMARY_SAVE = 40, 3, 5
 
 
 class Busy(Exception):
@@ -271,7 +271,7 @@ def reopen(txn, smap, alert, seen, lease):
             a.update(state=state, episode=incident["episode"], reopened_at=alert["sent"])
     refresh(incident, smap)
     txn.set(f"incidents/{incident['id']}", incident)
-    txn.set(f"alerts/{alert['key']}", {**seen, **lease, "state": state, "sent": alert["sent"], "done": False, "notice": None, "ai": None})
+    txn.set(f"alerts/{alert['key']}", {**seen, **lease, "state": state, "sent": alert["sent"], "done": False, "notice": None, "summary_saved": None})
     return incident
 
 
@@ -343,7 +343,7 @@ def settle(txn, alert, incident_id, found):
         lower_notified(incident)
     txn.set(apath, seen)
     txn.set(f"incidents/{incident['id']}", incident)
-    return seen["notice"], incident
+    return seen["notice"], incident, seen.get("summary_saved")
 
 
 def email(incident, alert, listed, said, ai):
@@ -412,6 +412,7 @@ def notice(kind, incident, alert, ai):
 
 
 def ops(cfg, payload, smap, db, api=call, now=None, message_id=""):
+    began = time.monotonic()
     now = time.time() if now is None else now
     alert = parse(payload, smap, now, message_id)
     if alert["state"] == "closed":
@@ -425,7 +426,7 @@ def ops(cfg, payload, smap, db, api=call, now=None, message_id=""):
     if incident is None:
         return {"action": "duplicate", "alert": alert["id"]}
     try:
-        return work(cfg, smap, db, api, now, alert, incident)
+        return work(cfg, smap, db, api, now, alert, incident, began)
     except Exception:
         release(db, alert, now + LEASE_SECONDS)
         raise
@@ -447,37 +448,42 @@ def release(db, alert, lease_until):
         pass
 
 
-def explain(cfg, db, api, alert, incident, began):
-    """The summary, asked for once per notice. A retry must repeat the same words,
-    because Google drops a repeated email only if every field is equal."""
-    if not cfg.get("model"):
+def explain(cfg, db, api, alert, incident, saved, began):
+    """The summary. Never raises and never runs past its share of the request,
+    because the email is written after it. A retry repeats the saved words, since
+    Google drops a repeated email only if every field is equal, but only while
+    the facts are the same (summary.basis)."""
+    model = cfg.get("model")
+    if not model:
         return {"status": "off"}
-    path = f"alerts/{alert['key']}"
-    kept = db.transact(lambda t: t.get(path)).get("ai")
-    if kept:
-        return kept
-    if time.monotonic() - began > SUMMARY_LATEST:
-        ai = {"status": "failed", "error": "no time left after the change lookup", "model": cfg["model"], "ms": 0}
-    else:
-        ai = summary.summarize(api, cfg["project"], cfg["model"], incident)
+    try:
+        basis = summary.basis(incident)
+        if saved and saved["basis"] == basis:
+            return saved["ai"]
+        left = SUMMARY_DONE_BY - (time.monotonic() - began)
+        if left < SUMMARY_MIN:
+            return {"status": "failed", "error": "no time left for it", "model": model, "ms": 0}
+        ai = summary.summarize(api, cfg["project"], model, incident, min(left, summary.TIMEOUT))
+    except Exception as e:  # noqa: BLE001 (the email must go out whatever broke)
+        return {"status": "failed", "error": clean(str(e), 200) or type(e).__name__, "model": model, "ms": 0}
 
     def keep(t):
-        seen = t.get(path)
-        if not seen.get("ai"):
-            seen["ai"] = ai
-            t.set(path, seen)
-        return seen["ai"]
+        path = f"alerts/{alert['key']}"
+        t.set(path, {**t.get(path), "summary_saved": {"basis": basis, "ai": ai}})
 
-    return db.transact(keep)
+    try:
+        summary.within(SUMMARY_SAVE, lambda: db.transact(keep))
+    except Exception as e:  # noqa: BLE001 (unsaved, a retry would only ask again)
+        log.warning(json.dumps({"event": "summary_not_saved", "severity": "WARNING", "incident": incident["id"], "error": clean(str(e), 200)}))
+    return ai
 
 
-def work(cfg, smap, db, api, now, alert, incident):
-    began = time.monotonic()
+def work(cfg, smap, db, api, now, alert, incident, began):
     incident_id, active = incident["id"], current(incident)
     found = changes.lookup(api, cfg["view"], cfg["projects"], smap, incident["alerting_services"], [a.get("reopened_at", a["started_at"]) for a in active], cfg["lookback_min"], now)
     found.update(episode=incident["episode"], alerts_known=len(incident["alerts"]))
-    kind, incident = db.transact(lambda t: settle(t, alert, incident_id, found))
-    ai = explain(cfg, db, api, alert, incident, began) if kind != "incident_updated" else {"status": "off"}
+    kind, incident, saved = db.transact(lambda t: settle(t, alert, incident_id, found))
+    ai = explain(cfg, db, api, alert, incident, saved, began) if kind != "incident_updated" else {"status": "off"}
     out = notice(kind, incident, alert, ai)
     (log.warning if kind == "incident_updated" else log.error)(json.dumps(out))
 

@@ -21,17 +21,23 @@ cause, a confidence, the changes it rests on, and one thing to check first.
 grouping, the suspects, the severity or whether an email is sent, and the handler
 never sees it. Actions still come from the fixed table and levels in ADR-0012.
 
-**The email does not depend on it.** One try, 12 seconds. A failure, a slow
+**The email does not depend on it.** One try, 12 seconds in total. A failure, a slow
 answer or a malformed one becomes "none this time", and the facts are unchanged.
-If the change lookup used up the time, the model is not asked.
+The summary must be done 40 seconds into the request, counted from its start, or
+the model is not asked. Saving it gets 5 seconds more, and a failed save is logged
+and ignored.
+
+**Checkable.** The model sees only the changes the email lists, so it cannot cite
+one the reader does not have. It is told when the search for changes failed or was
+partial.
 
 **Untrusted in, untrusted out.** Whoever makes a change picks its resource name,
 so the prompt can carry someone else's instructions. The prompt says to treat it
 as data, but the design does not rely on that. The answer must be the JSON asked
 for, may cite only changes in the list, and is shown at low confidence if it cites
-none. It is never shown at high confidence unless a cited change came within 15
-minutes of the alert: in the first live test the model was "high" about a
-failover that had finished cleanly 31 minutes before. Links, addresses and dotted names are removed, and an answer that mentions
+none. It is never shown at high confidence unless a cited change worked, came before the
+first alert, and was within 15 minutes of an alert. In the first live test the model was "high" about a
+failover that had finished cleanly 31 minutes before. Links, addresses, dotted names and host:port pairs are removed, and an answer that mentions
 approving anything is dropped, because the approval command is what an attacker
 would want the reader to run. A misleading sentence can still get through. The
 email labels the line as AI and shows the facts next to it.
@@ -60,7 +66,8 @@ September 2, 2027. The model is a variable.
 
 - Off by default (`enable_summary` in `incident/`). When off, the email line says "off".
 - Each email costs a fraction of a cent. Incidents that only gain a minor alert ask nothing.
-- A retry repeats the saved summary, so Google still drops a repeated email.
+- A retry repeats the saved summary while the facts are the same, so Google still
+  drops a repeated email. If they changed, or the save failed, it asks again.
 - The summary can be wrong. Nothing here measures how often. Compare it with what
   happened before trusting it more.
 - This is a language model explaining rule-based results. It does not detect
