@@ -9,7 +9,8 @@ it, so a failure here never delays a fix (ADR-0010).
              1. record the alert and join it to an incident (one transaction)
              2. look up recent changes
              3. save the suspects, decide whether to notify
-             4. write the notice, then mark the alert done
+             4. ask Gemini for a short summary, if an email is due and it is on
+             5. write the notice, then mark the alert done
 
 Pub/Sub delivers at least once, in any order, and in parallel. Each alert has
 one document, keyed by its Monitoring incident id. The first delivery takes a
@@ -37,6 +38,7 @@ from google.auth.transport.requests import AuthorizedSession
 import changes
 import servicemap
 import store
+import summary
 from changes import clean, iso, obj
 from handler import SCOPES, Handler, Skip, decode
 
@@ -57,6 +59,9 @@ NOTICE_ALERTS = 50
 # What one email shows. A label extracted from a log entry holds 1024 characters.
 EMAIL_SUSPECTS = 3
 EMAIL_CHARS = 900
+# The service has 60 seconds. A summary not begun by now is skipped, so a slow
+# change lookup cannot push the email past the limit.
+SUMMARY_LATEST = 30
 
 
 class Busy(Exception):
@@ -73,19 +78,20 @@ def config():
         "lookback_min": int(os.environ.get("LOOKBACK_MINUTES", "45")),
         "window_s": int(os.environ.get("GROUP_WINDOW_SECONDS", "300")),
         "max_s": int(os.environ.get("GROUP_MAX_SECONDS", "1800")),
+        "model": os.environ.get("GEMINI_MODEL", ""),  # empty: no summaries
     }
 
 
 _local = threading.local()
 
 
-def call(method, url, **kw):
+def call(method, url, timeout=10, **kw):
     """One Google API call. Sessions are per thread; the timeout is short so a
     slow lookup cannot use up the request."""
     if not hasattr(_local, "session"):
         creds, _ = google.auth.default(scopes=SCOPES)
         _local.session = AuthorizedSession(creds)
-    r = _local.session.request(method, url, timeout=10, **kw)
+    r = _local.session.request(method, url, timeout=timeout, **kw)
     if r.status_code == 409:  # ABORTED (lost a race) or ALREADY_EXISTS (same thing)
         raise store.Conflict(url)
     if r.status_code >= 400:
@@ -265,7 +271,7 @@ def reopen(txn, smap, alert, seen, lease):
             a.update(state=state, episode=incident["episode"], reopened_at=alert["sent"])
     refresh(incident, smap)
     txn.set(f"incidents/{incident['id']}", incident)
-    txn.set(f"alerts/{alert['key']}", {**seen, **lease, "state": state, "sent": alert["sent"], "done": False, "notice": None})
+    txn.set(f"alerts/{alert['key']}", {**seen, **lease, "state": state, "sent": alert["sent"], "done": False, "notice": None, "ai": None})
     return incident
 
 
@@ -340,7 +346,7 @@ def settle(txn, alert, incident_id, found):
     return seen["notice"], incident
 
 
-def email(incident, alert, listed, said):
+def email(incident, alert, listed, said, ai):
     """The notice as short flat strings, because an alert policy can only extract
     single fields. The text is already reduced to plain characters (changes.clean),
     without the brackets and backticks a Markdown link or code span needs."""
@@ -357,6 +363,7 @@ def email(incident, alert, listed, said):
         "first": incident["likely_first_service"],
         "alerts": cut(f"{len(incident['alerts'])}: {', '.join(names)}"),
         "searched": cut(said),
+        "ai": cut(summary.line(ai)),
     }
     found = incident["changes"]["suspects"]
     for i in range(EMAIL_SUSPECTS):
@@ -370,7 +377,7 @@ def email(incident, alert, listed, said):
     return out
 
 
-def notice(kind, incident, alert):
+def notice(kind, incident, alert, ai):
     ch = incident["changes"]
     w = ch["window"]
     if ch["status"] == "ok":
@@ -399,7 +406,8 @@ def notice(kind, incident, alert):
         "alert_count": len(incident["alerts"]),
         "alerts": [{**{k: a[k] for k in ("id", "policy", "service", "severity", "state", "summary")}, "started_at": iso(a["started_at"])} for a in listed],
         "changes": ch,
-        "email": email(incident, alert, listed, said),
+        "ai": ai,
+        "email": email(incident, alert, listed, said, ai),
     }
 
 
@@ -439,12 +447,38 @@ def release(db, alert, lease_until):
         pass
 
 
+def explain(cfg, db, api, alert, incident, began):
+    """The summary, asked for once per notice. A retry must repeat the same words,
+    because Google drops a repeated email only if every field is equal."""
+    if not cfg.get("model"):
+        return {"status": "off"}
+    path = f"alerts/{alert['key']}"
+    kept = db.transact(lambda t: t.get(path)).get("ai")
+    if kept:
+        return kept
+    if time.monotonic() - began > SUMMARY_LATEST:
+        ai = {"status": "failed", "error": "no time left after the change lookup", "model": cfg["model"], "ms": 0}
+    else:
+        ai = summary.summarize(api, cfg["project"], cfg["model"], incident)
+
+    def keep(t):
+        seen = t.get(path)
+        if not seen.get("ai"):
+            seen["ai"] = ai
+            t.set(path, seen)
+        return seen["ai"]
+
+    return db.transact(keep)
+
+
 def work(cfg, smap, db, api, now, alert, incident):
+    began = time.monotonic()
     incident_id, active = incident["id"], current(incident)
     found = changes.lookup(api, cfg["view"], cfg["projects"], smap, incident["alerting_services"], [a.get("reopened_at", a["started_at"]) for a in active], cfg["lookback_min"], now)
     found.update(episode=incident["episode"], alerts_known=len(incident["alerts"]))
     kind, incident = db.transact(lambda t: settle(t, alert, incident_id, found))
-    out = notice(kind, incident, alert)
+    ai = explain(cfg, db, api, alert, incident, began) if kind != "incident_updated" else {"status": "off"}
+    out = notice(kind, incident, alert, ai)
     (log.warning if kind == "incident_updated" else log.error)(json.dumps(out))
 
     def finish(t):

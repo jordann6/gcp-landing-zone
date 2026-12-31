@@ -39,7 +39,7 @@ resource "google_monitoring_alert_policy" "incident" {
     condition_matched_log {
       filter = "${trimspace(local.incident_emails)} AND jsonPayload.email.level${each.value}\"critical\""
       label_extractors = {
-        for l in ["incident", "level", "sent", "first", "alerts", "searched", "suspect_1", "suspect_2", "suspect_3"] :
+        for l in ["incident", "level", "sent", "first", "alerts", "searched", "suspect_1", "suspect_2", "suspect_3", "ai"] :
         l => "EXTRACT(jsonPayload.email.${l})"
       }
     }
@@ -64,6 +64,8 @@ resource "google_monitoring_alert_policy" "incident" {
       Likely first service to fail: `$${log.extracted_label.first}`
 
       Alerts so far: `$${log.extracted_label.alerts}`
+
+      AI summary (Gemini, can be wrong, nothing acts on it): `$${log.extracted_label.ai}`
 
       Recent changes (suspects, not a cause):
 

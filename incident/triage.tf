@@ -23,6 +23,7 @@
 locals {
   triage        = var.enable_triage ? { triage = true } : {}
   triage_deploy = var.enable_triage && local.deploy ? { triage = true } : {}
+  summary       = var.enable_triage && var.enable_summary ? { summary = true } : {}
 
   # The bucket is terraform/logging.tf's google_logging_project_bucket_config.org.
   # That root has no output for it, so its fixed ID is repeated here.
@@ -147,6 +148,37 @@ resource "google_project_iam_member" "triage_store" {
   }
 }
 
+# ---- what it may ask: Gemini, for the email summary ---------------------------
+#
+# One permission, to send a prompt. No tuning, no stored prompts, no endpoints to
+# manage. The handler's identity does not get it (ADR-0014).
+
+resource "google_project_service" "summary" {
+  for_each = local.summary
+
+  project            = local.logging_project
+  service            = "aiplatform.googleapis.com"
+  disable_on_destroy = false
+}
+
+resource "google_project_iam_custom_role" "summary" {
+  for_each = local.summary
+
+  project     = local.logging_project
+  role_id     = "lzIncidentSummary"
+  title       = "Incident triage: ask Gemini"
+  description = "Send a prompt to a model on Vertex AI. Nothing else."
+  permissions = ["aiplatform.endpoints.predict"]
+}
+
+resource "google_project_iam_member" "summary" {
+  for_each = local.summary
+
+  project = local.logging_project
+  role    = google_project_iam_custom_role.summary[each.key].name
+  member  = google_service_account.triage["triage"].member
+}
+
 # ---- the service --------------------------------------------------------------
 
 resource "google_cloud_run_v2_service" "triage" {
@@ -218,12 +250,19 @@ resource "google_cloud_run_v2_service" "triage" {
         name  = "GROUP_MAX_SECONDS"
         value = "1800"
       }
+      # Empty turns summaries off.
+      env {
+        name  = "GEMINI_MODEL"
+        value = var.enable_summary ? var.summary_model : ""
+      }
     }
   }
 
   depends_on = [
     google_logging_log_view_iam_member.triage,
     google_project_iam_member.triage_store,
+    google_project_iam_member.summary,
+    google_project_service.summary,
   ]
 }
 
