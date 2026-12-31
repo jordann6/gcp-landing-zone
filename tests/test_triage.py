@@ -577,8 +577,8 @@ class UntrustedText(Base):
 
     def test_triage_names_no_acting_call(self):
         app = ROOT / "incident/app"
-        src = "".join((app / f).read_text() for f in ("triage.py", "changes.py", "store.py", "servicemap.py"))
-        self.assertEqual(sorted(set(re.findall(r"https://([a-z.]+)", src))), ["firestore.googleapis.com", "logging.googleapis.com"])
+        src = "".join((app / f).read_text() for f in ("triage.py", "changes.py", "store.py", "servicemap.py", "summary.py"))
+        self.assertEqual(sorted(set(re.findall(r"https://([a-z.]+)", src))), ["aiplatform.us.rep.googleapis.com", "firestore.googleapis.com", "logging.googleapis.com"])
 
 
 class Map(unittest.TestCase):

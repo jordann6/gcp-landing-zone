@@ -9,7 +9,8 @@ it, so a failure here never delays a fix (ADR-0010).
              1. record the alert and join it to an incident (one transaction)
              2. look up recent changes
              3. save the suspects, decide whether to notify
-             4. write the notice, then mark the alert done
+             4. ask Gemini for a short summary, if an email is due and it is on
+             5. write the notice, then mark the alert done
 
 Pub/Sub delivers at least once, in any order, and in parallel. Each alert has
 one document, keyed by its Monitoring incident id. The first delivery takes a
@@ -37,7 +38,8 @@ from google.auth.transport.requests import AuthorizedSession
 import changes
 import servicemap
 import store
-from changes import clean, iso, obj
+import summary
+from changes import EMAIL_SUSPECTS, clean, iso, obj
 from handler import SCOPES, Handler, Skip, decode
 
 log = logging.getLogger("triage")
@@ -55,8 +57,11 @@ BOARD_MAX = 500
 INCIDENT_MAX = 500
 NOTICE_ALERTS = 50
 # What one email shows. A label extracted from a log entry holds 1024 characters.
-EMAIL_SUSPECTS = 3
 EMAIL_CHARS = 900
+# Seconds. The service has 60, counted from the start of the request. The summary
+# must be done by 40, is skipped with under 3 left, and gets 5 more to be saved,
+# which leaves room to write the notice.
+SUMMARY_DONE_BY, SUMMARY_MIN, SUMMARY_SAVE = 40, 3, 5
 
 
 class Busy(Exception):
@@ -73,19 +78,20 @@ def config():
         "lookback_min": int(os.environ.get("LOOKBACK_MINUTES", "45")),
         "window_s": int(os.environ.get("GROUP_WINDOW_SECONDS", "300")),
         "max_s": int(os.environ.get("GROUP_MAX_SECONDS", "1800")),
+        "model": os.environ.get("GEMINI_MODEL", ""),  # empty: no summaries
     }
 
 
 _local = threading.local()
 
 
-def call(method, url, **kw):
+def call(method, url, timeout=10, **kw):
     """One Google API call. Sessions are per thread; the timeout is short so a
     slow lookup cannot use up the request."""
     if not hasattr(_local, "session"):
         creds, _ = google.auth.default(scopes=SCOPES)
         _local.session = AuthorizedSession(creds)
-    r = _local.session.request(method, url, timeout=10, **kw)
+    r = _local.session.request(method, url, timeout=timeout, **kw)
     if r.status_code == 409:  # ABORTED (lost a race) or ALREADY_EXISTS (same thing)
         raise store.Conflict(url)
     if r.status_code >= 400:
@@ -265,7 +271,7 @@ def reopen(txn, smap, alert, seen, lease):
             a.update(state=state, episode=incident["episode"], reopened_at=alert["sent"])
     refresh(incident, smap)
     txn.set(f"incidents/{incident['id']}", incident)
-    txn.set(f"alerts/{alert['key']}", {**seen, **lease, "state": state, "sent": alert["sent"], "done": False, "notice": None})
+    txn.set(f"alerts/{alert['key']}", {**seen, **lease, "state": state, "sent": alert["sent"], "done": False, "notice": None, "summary_saved": None})
     return incident
 
 
@@ -337,10 +343,10 @@ def settle(txn, alert, incident_id, found):
         lower_notified(incident)
     txn.set(apath, seen)
     txn.set(f"incidents/{incident['id']}", incident)
-    return seen["notice"], incident
+    return seen["notice"], incident, seen.get("summary_saved")
 
 
-def email(incident, alert, listed, said):
+def email(incident, alert, listed, said, ai):
     """The notice as short flat strings, because an alert policy can only extract
     single fields. The text is already reduced to plain characters (changes.clean),
     without the brackets and backticks a Markdown link or code span needs."""
@@ -357,6 +363,7 @@ def email(incident, alert, listed, said):
         "first": incident["likely_first_service"],
         "alerts": cut(f"{len(incident['alerts'])}: {', '.join(names)}"),
         "searched": cut(said),
+        "ai": cut(summary.line(ai)),
     }
     found = incident["changes"]["suspects"]
     for i in range(EMAIL_SUSPECTS):
@@ -370,7 +377,7 @@ def email(incident, alert, listed, said):
     return out
 
 
-def notice(kind, incident, alert):
+def notice(kind, incident, alert, ai):
     ch = incident["changes"]
     w = ch["window"]
     if ch["status"] == "ok":
@@ -399,11 +406,13 @@ def notice(kind, incident, alert):
         "alert_count": len(incident["alerts"]),
         "alerts": [{**{k: a[k] for k in ("id", "policy", "service", "severity", "state", "summary")}, "started_at": iso(a["started_at"])} for a in listed],
         "changes": ch,
-        "email": email(incident, alert, listed, said),
+        "ai": ai,
+        "email": email(incident, alert, listed, said, ai),
     }
 
 
 def ops(cfg, payload, smap, db, api=call, now=None, message_id=""):
+    began = time.monotonic()
     now = time.time() if now is None else now
     alert = parse(payload, smap, now, message_id)
     if alert["state"] == "closed":
@@ -417,7 +426,7 @@ def ops(cfg, payload, smap, db, api=call, now=None, message_id=""):
     if incident is None:
         return {"action": "duplicate", "alert": alert["id"]}
     try:
-        return work(cfg, smap, db, api, now, alert, incident)
+        return work(cfg, smap, db, api, now, alert, incident, began)
     except Exception:
         release(db, alert, now + LEASE_SECONDS)
         raise
@@ -439,12 +448,43 @@ def release(db, alert, lease_until):
         pass
 
 
-def work(cfg, smap, db, api, now, alert, incident):
+def explain(cfg, db, api, alert, incident, saved, began):
+    """The summary. Never raises and never runs past its share of the request,
+    because the email is written after it. A retry repeats the saved words, since
+    Google drops a repeated email only if every field is equal, but only while
+    the facts are the same (summary.basis)."""
+    model = cfg.get("model")
+    if not model:
+        return {"status": "off"}
+    try:
+        basis = summary.basis(incident)
+        if saved and saved["basis"] == basis:
+            return saved["ai"]
+        left = SUMMARY_DONE_BY - (time.monotonic() - began)
+        if left < SUMMARY_MIN:
+            return {"status": "failed", "error": "no time left for it", "model": model, "ms": 0}
+        ai = summary.summarize(api, cfg["project"], model, incident, min(left, summary.TIMEOUT))
+    except Exception as e:  # noqa: BLE001 (the email must go out whatever broke)
+        return {"status": "failed", "error": clean(str(e), 200) or type(e).__name__, "model": model, "ms": 0}
+
+    def keep(t):
+        path = f"alerts/{alert['key']}"
+        t.set(path, {**t.get(path), "summary_saved": {"basis": basis, "ai": ai}})
+
+    try:
+        summary.within(SUMMARY_SAVE, lambda: db.transact(keep))
+    except Exception as e:  # noqa: BLE001 (unsaved, a retry would only ask again)
+        log.warning(json.dumps({"event": "summary_not_saved", "severity": "WARNING", "incident": incident["id"], "error": clean(str(e), 200)}))
+    return ai
+
+
+def work(cfg, smap, db, api, now, alert, incident, began):
     incident_id, active = incident["id"], current(incident)
     found = changes.lookup(api, cfg["view"], cfg["projects"], smap, incident["alerting_services"], [a.get("reopened_at", a["started_at"]) for a in active], cfg["lookback_min"], now)
     found.update(episode=incident["episode"], alerts_known=len(incident["alerts"]))
-    kind, incident = db.transact(lambda t: settle(t, alert, incident_id, found))
-    out = notice(kind, incident, alert)
+    kind, incident, saved = db.transact(lambda t: settle(t, alert, incident_id, found))
+    ai = explain(cfg, db, api, alert, incident, saved, began) if kind != "incident_updated" else {"status": "off"}
+    out = notice(kind, incident, alert, ai)
     (log.warning if kind == "incident_updated" else log.error)(json.dumps(out))
 
     def finish(t):

@@ -88,6 +88,28 @@ variable "triage_lookback_minutes" {
   }
 }
 
+variable "enable_summary" {
+  description = "Let incident-triage ask Gemini on Vertex AI for a short summary in each incident email. Advice only, and the email goes out without it if the model fails. Needs enable_triage."
+  type        = bool
+  default     = false
+
+  validation {
+    condition     = !var.enable_summary || var.enable_triage
+    error_message = "enable_summary needs enable_triage."
+  }
+}
+
+variable "summary_model" {
+  description = "Gemini model for the summary, by its stable ID. It must be offered on the US multi-region endpoint."
+  type        = string
+  default     = "gemini-3.8-flash"
+
+  validation {
+    condition     = can(regex("^gemini-[a-z0-9.-]+$", var.summary_model))
+    error_message = "summary_model must be a Gemini model ID, such as gemini-3.8-flash."
+  }
+}
+
 variable "approvers" {
   description = "Who may approve a handler action with make approve, as IAM members (user:you@example.com). Empty means nobody can, so every action that needs approval expires."
   type        = list(string)

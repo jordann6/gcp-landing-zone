@@ -163,7 +163,7 @@ test-handler: ## Unit tests for the incident handler (stubbed APIs, no credentia
 
 .PHONY: test-triage
 test-triage: ## Unit tests for incident triage: replayed alerts, stubbed APIs, no credentials (needs PyYAML)
-	python3 -m unittest tests.test_triage
+	python3 -m unittest tests.test_triage tests.test_summary
 
 .PHONY: set-db-password
 set-db-password: ## Set the app DB password in Cloud SQL and the empty Secret Manager shell, out of band (never in state)

@@ -11,6 +11,8 @@ import datetime
 import re
 
 MAX_SUSPECTS = 5
+# What one email shows, and so all that the summary may cite.
+EMAIL_SUSPECTS = 3
 PAGE_SIZE = 500
 MAX_PAGES = 3
 UTC = datetime.timezone.utc
@@ -28,7 +30,7 @@ def clean(value, limit=160):
     if not isinstance(value, str):
         return ""
     text = re.sub(r"[^A-Za-z0-9 @._/:+,=()*#-]", "?", value[: limit * 4])
-    text = re.sub(r"\s+", " ", text.replace("://", ":")).strip()
+    text = re.sub(r"\s+", " ", re.sub(r":/{2,}", ":", text)).strip()
     return text if len(text) <= limit else text[: limit - 3] + "..."
 
 
