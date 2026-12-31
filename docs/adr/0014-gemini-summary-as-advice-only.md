@@ -29,7 +29,9 @@ If the change lookup used up the time, the model is not asked.
 so the prompt can carry someone else's instructions. The prompt says to treat it
 as data, but the design does not rely on that. The answer must be the JSON asked
 for, may cite only changes in the list, and is shown at low confidence if it cites
-none. Links, addresses and dotted names are removed, and an answer that mentions
+none. It is never shown at high confidence unless a cited change came within 15
+minutes of the alert: in the first live test the model was "high" about a
+failover that had finished cleanly 31 minutes before. Links, addresses and dotted names are removed, and an answer that mentions
 approving anything is dropped, because the approval command is what an attacker
 would want the reader to run. A misleading sentence can still get through. The
 email labels the line as AI and shows the facts next to it.

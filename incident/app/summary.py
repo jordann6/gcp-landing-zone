@@ -10,6 +10,7 @@ follow its instructions:
   - it must be the JSON asked for, or it is dropped
   - it may only cite changes that are in the list it was given
   - with no change cited, its confidence is shown as low
+  - with only older changes cited, its confidence is never shown as high
   - names, addresses and links are removed, and anything about approving is dropped
 Every failure ends as one line saying there is no summary. It never raises.
 """
@@ -26,6 +27,9 @@ TIMEOUT = 12  # seconds, one try. The email waits for this and no longer.
 MAX_ALERTS = 10
 CAUSE_CHARS, CHECK_CHARS = 380, 280
 CONFIDENCE = ("low", "medium", "high")
+# In the first live test the model was "high" about a failover that had finished
+# 31 minutes before the alert. High needs a cited change at least this close.
+CLOSE_MINUTES = 15
 
 INSTRUCTIONS = """You help an on-call engineer read one incident in a Google Cloud environment.
 
@@ -41,6 +45,9 @@ Rules:
   change unless its method clearly fits the failure.
 - A change with after_first_alert true cannot have caused the first alert.
 - A change with failed true changed nothing.
+- minutes_before_next_alert matters. Over 15 minutes is weak timing: the change
+  may have finished and worked. Say how many minutes before the alert it was.
+  Never write "shortly before" or "just before".
 - Refer to changes by number, such as "change 1". Do not write resource names,
   email addresses, links or commands.
 - likely_cause: at most two short sentences.
@@ -118,8 +125,8 @@ def text(value, limit):
     return out if len(out) <= limit else out[: limit - 3] + "..."
 
 
-def read(response, n):
-    """The checked answer. n is how many changes were listed."""
+def read(response, suspects):
+    """The checked answer. suspects is the list of changes it was given."""
     first = (response.get("candidates") or [{}])[0]
     if first.get("finishReason") != "STOP":
         raise ValueError(f"stopped early: {clean(first.get('finishReason')) or 'no answer'}")
@@ -128,11 +135,14 @@ def read(response, n):
     if not isinstance(got, dict) or got.get("confidence") not in CONFIDENCE or not isinstance(got.get("changes_cited"), list):
         raise ValueError("not the JSON that was asked for")
     cited = got["changes_cited"]
-    if any(type(c) is not int or not 1 <= c <= n for c in cited):
+    if any(type(c) is not int or not 1 <= c <= len(suspects) for c in cited):
         raise ValueError("it cited a change that is not in the list")
+    confidence = got["confidence"] if cited else "low"
+    if confidence == "high" and min(suspects[c - 1]["minutes_before_next_alert"] for c in cited) > CLOSE_MINUTES:
+        confidence = "medium"
     return {
         "likely_cause": text(got.get("likely_cause"), CAUSE_CHARS),
-        "confidence": got["confidence"] if cited else "low",
+        "confidence": confidence,
         "changes_cited": sorted(set(cited)),
         "check_first": text(got.get("check_first"), CHECK_CHARS),
     }
@@ -145,7 +155,7 @@ def summarize(api, project, model, incident):
     try:
         url = f"{HOST}/v1/projects/{project}/locations/us/publishers/google/models/{model}:generateContent"
         response = api("POST", url, timeout=TIMEOUT, json=request(incident))
-        out = {"status": "ok", **read(response, len(incident["changes"]["suspects"]))}
+        out = {"status": "ok", **read(response, incident["changes"]["suspects"])}
         used = response.get("usageMetadata") or {}
         out["tokens"] = {k: used.get(k) for k in ("promptTokenCount", "candidatesTokenCount", "thoughtsTokenCount")}
     except Exception as e:  # noqa: BLE001 (the email must go out whatever broke)
