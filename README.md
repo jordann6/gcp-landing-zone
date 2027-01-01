@@ -426,8 +426,10 @@ key anywhere:
 - **Workflows.** `apply.yml` (plan as `sa-gha-plan`, reviewer gate, apply the
   saved plan as `sa-gha-apply`), `destroy.yml` (gated destroy plus a check that
   nothing hourly survived), and `ttl-guard.yml` (hourly at :37, read-only, over
-  network, workload, compute, and ci-proof). All three pin platform-guardrails
-  by SHA (`v1.8.1`) and pass the same SHA as `guardrails_ref`.
+  network, workload, compute, and ci-proof). Each pins platform-guardrails
+  by SHA and passes the same SHA as `guardrails_ref`. `apply.yml` is on `v1.14.0`,
+  which also checks the saved plan against the plan policy and reports findings as
+  warnings. The other two are on `v1.8.1`.
 
 Proven live 2026-10-26, all on federated identities with no key:
 
