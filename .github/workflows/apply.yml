@@ -31,6 +31,7 @@ jobs:
     with:
       guardrails_ref: 71f8c745287c6c62a3a0921ed29090e524615b1c
       terraform_dir: ci-proof
+      enforce_plan_policy: true
       environment: prod-apply
       gcp_workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
       gcp_plan_service_account: ${{ vars.GCP_PLAN_SA }}
