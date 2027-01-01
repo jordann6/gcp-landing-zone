@@ -27,9 +27,9 @@ jobs:
     permissions:
       contents: read
       id-token: write
-    uses: jordann6/platform-guardrails/.github/workflows/tf-apply.yml@d00b4514d6968a77b11e1e30648b9065c424894f # v1.14.0
+    uses: jordann6/platform-guardrails/.github/workflows/tf-apply.yml@71f8c745287c6c62a3a0921ed29090e524615b1c # v1.14.1
     with:
-      guardrails_ref: d00b4514d6968a77b11e1e30648b9065c424894f
+      guardrails_ref: 71f8c745287c6c62a3a0921ed29090e524615b1c
       terraform_dir: ci-proof
       environment: prod-apply
       gcp_workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}

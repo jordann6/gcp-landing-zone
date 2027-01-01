@@ -25,86 +25,86 @@ permissions:
 
 jobs:
   static_bootstrap:
-    uses: jordann6/platform-guardrails/.github/workflows/tf-ci.yml@90e950dbc92fec54a3f8d08f207c5464c3679e35 # v1.13.0
+    uses: jordann6/platform-guardrails/.github/workflows/tf-ci.yml@71f8c745287c6c62a3a0921ed29090e524615b1c # v1.14.1
     with:
-      guardrails_ref: 90e950dbc92fec54a3f8d08f207c5464c3679e35
+      guardrails_ref: 71f8c745287c6c62a3a0921ed29090e524615b1c
       terraform_dir: bootstrap
       skip_policy: false
 
   static:
-    uses: jordann6/platform-guardrails/.github/workflows/tf-ci.yml@90e950dbc92fec54a3f8d08f207c5464c3679e35 # v1.13.0
+    uses: jordann6/platform-guardrails/.github/workflows/tf-ci.yml@71f8c745287c6c62a3a0921ed29090e524615b1c # v1.14.1
     with:
-      guardrails_ref: 90e950dbc92fec54a3f8d08f207c5464c3679e35
+      guardrails_ref: 71f8c745287c6c62a3a0921ed29090e524615b1c
       terraform_dir: terraform
       skip_policy: false
 
   static_network:
-    uses: jordann6/platform-guardrails/.github/workflows/tf-ci.yml@90e950dbc92fec54a3f8d08f207c5464c3679e35 # v1.13.0
+    uses: jordann6/platform-guardrails/.github/workflows/tf-ci.yml@71f8c745287c6c62a3a0921ed29090e524615b1c # v1.14.1
     with:
-      guardrails_ref: 90e950dbc92fec54a3f8d08f207c5464c3679e35
+      guardrails_ref: 71f8c745287c6c62a3a0921ed29090e524615b1c
       terraform_dir: network
       skip_policy: false
 
   static_workload:
-    uses: jordann6/platform-guardrails/.github/workflows/tf-ci.yml@90e950dbc92fec54a3f8d08f207c5464c3679e35 # v1.13.0
+    uses: jordann6/platform-guardrails/.github/workflows/tf-ci.yml@71f8c745287c6c62a3a0921ed29090e524615b1c # v1.14.1
     with:
-      guardrails_ref: 90e950dbc92fec54a3f8d08f207c5464c3679e35
+      guardrails_ref: 71f8c745287c6c62a3a0921ed29090e524615b1c
       terraform_dir: workload
       skip_policy: false
 
   static_image:
-    uses: jordann6/platform-guardrails/.github/workflows/tf-ci.yml@90e950dbc92fec54a3f8d08f207c5464c3679e35 # v1.13.0
+    uses: jordann6/platform-guardrails/.github/workflows/tf-ci.yml@71f8c745287c6c62a3a0921ed29090e524615b1c # v1.14.1
     with:
-      guardrails_ref: 90e950dbc92fec54a3f8d08f207c5464c3679e35
+      guardrails_ref: 71f8c745287c6c62a3a0921ed29090e524615b1c
       terraform_dir: image
       skip_policy: false
 
   static_compute:
-    uses: jordann6/platform-guardrails/.github/workflows/tf-ci.yml@90e950dbc92fec54a3f8d08f207c5464c3679e35 # v1.13.0
+    uses: jordann6/platform-guardrails/.github/workflows/tf-ci.yml@71f8c745287c6c62a3a0921ed29090e524615b1c # v1.14.1
     with:
-      guardrails_ref: 90e950dbc92fec54a3f8d08f207c5464c3679e35
+      guardrails_ref: 71f8c745287c6c62a3a0921ed29090e524615b1c
       terraform_dir: compute
       skip_policy: false
 
   static_observability:
-    uses: jordann6/platform-guardrails/.github/workflows/tf-ci.yml@90e950dbc92fec54a3f8d08f207c5464c3679e35 # v1.13.0
+    uses: jordann6/platform-guardrails/.github/workflows/tf-ci.yml@71f8c745287c6c62a3a0921ed29090e524615b1c # v1.14.1
     with:
-      guardrails_ref: 90e950dbc92fec54a3f8d08f207c5464c3679e35
+      guardrails_ref: 71f8c745287c6c62a3a0921ed29090e524615b1c
       terraform_dir: observability
       skip_policy: false
 
   static_incident:
-    uses: jordann6/platform-guardrails/.github/workflows/tf-ci.yml@90e950dbc92fec54a3f8d08f207c5464c3679e35 # v1.13.0
+    uses: jordann6/platform-guardrails/.github/workflows/tf-ci.yml@71f8c745287c6c62a3a0921ed29090e524615b1c # v1.14.1
     with:
-      guardrails_ref: 90e950dbc92fec54a3f8d08f207c5464c3679e35
+      guardrails_ref: 71f8c745287c6c62a3a0921ed29090e524615b1c
       terraform_dir: incident
       skip_policy: false
 
   static_rotation:
-    uses: jordann6/platform-guardrails/.github/workflows/tf-ci.yml@90e950dbc92fec54a3f8d08f207c5464c3679e35 # v1.13.0
+    uses: jordann6/platform-guardrails/.github/workflows/tf-ci.yml@71f8c745287c6c62a3a0921ed29090e524615b1c # v1.14.1
     with:
-      guardrails_ref: 90e950dbc92fec54a3f8d08f207c5464c3679e35
+      guardrails_ref: 71f8c745287c6c62a3a0921ed29090e524615b1c
       terraform_dir: rotation
       skip_policy: false
 
   static_edge:
-    uses: jordann6/platform-guardrails/.github/workflows/tf-ci.yml@90e950dbc92fec54a3f8d08f207c5464c3679e35 # v1.13.0
+    uses: jordann6/platform-guardrails/.github/workflows/tf-ci.yml@71f8c745287c6c62a3a0921ed29090e524615b1c # v1.14.1
     with:
-      guardrails_ref: 90e950dbc92fec54a3f8d08f207c5464c3679e35
+      guardrails_ref: 71f8c745287c6c62a3a0921ed29090e524615b1c
       terraform_dir: edge
       skip_policy: false
 
   static_slo:
-    uses: jordann6/platform-guardrails/.github/workflows/tf-ci.yml@90e950dbc92fec54a3f8d08f207c5464c3679e35 # v1.13.0
+    uses: jordann6/platform-guardrails/.github/workflows/tf-ci.yml@71f8c745287c6c62a3a0921ed29090e524615b1c # v1.14.1
     with:
-      guardrails_ref: 90e950dbc92fec54a3f8d08f207c5464c3679e35
+      guardrails_ref: 71f8c745287c6c62a3a0921ed29090e524615b1c
       terraform_dir: slo
       skip_policy: false
 
   static_ci_proof:
-    uses: jordann6/platform-guardrails/.github/workflows/tf-ci.yml@90e950dbc92fec54a3f8d08f207c5464c3679e35 # v1.13.0
+    uses: jordann6/platform-guardrails/.github/workflows/tf-ci.yml@71f8c745287c6c62a3a0921ed29090e524615b1c # v1.14.1
     with:
-      guardrails_ref: 90e950dbc92fec54a3f8d08f207c5464c3679e35
+      guardrails_ref: 71f8c745287c6c62a3a0921ed29090e524615b1c
       terraform_dir: ci-proof
       skip_policy: false
 
@@ -312,7 +312,7 @@ jobs:
           persist-credentials: false
       - name: The gate needs every other job
         run: scripts/gate-coverage.sh
-      - uses: jordann6/platform-guardrails/.github/actions/gate@90e950dbc92fec54a3f8d08f207c5464c3679e35 # v1.13.0
+      - uses: jordann6/platform-guardrails/.github/actions/gate@71f8c745287c6c62a3a0921ed29090e524615b1c # v1.14.1
         if: ${{ !cancelled() }}
         with:
           needs: ${{ toJSON(needs) }}
