@@ -270,3 +270,52 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: shellcheck -x scripts/*.sh
+
+  # The one check a ruleset on main can require. It fails if any job above failed, was
+  # cancelled, or was skipped without a reason. The only skips allowed are the cost
+  # jobs, and only while FINOPS_GATE_ENABLED is not "true".
+  gate:
+    name: gate
+    if: always() && github.event_name == 'pull_request'
+    needs:
+      - static_bootstrap
+      - static
+      - static_network
+      - static_workload
+      - static_image
+      - static_compute
+      - static_observability
+      - static_incident
+      - static_rotation
+      - static_edge
+      - static_slo
+      - static_ci_proof
+      - finops_terraform
+      - finops_image
+      - finops_network
+      - finops_workload
+      - finops_compute
+      - finops_observability
+      - finops_incident
+      - finops_rotation
+      - finops_edge
+      - finops_slo
+      - repo_policy
+      - unit
+      - shell
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: The gate needs every other job
+        run: scripts/gate-coverage.sh
+      # Pinned to the commit that added the action, ahead of platform-guardrails v1.13.0.
+      - uses: jordann6/platform-guardrails/.github/actions/gate@51c28a9395dd3af6bd331b6662e2bb4766bb6950
+        if: ${{ !cancelled() }}
+        with:
+          needs: ${{ toJSON(needs) }}
+          # Listed only while the cost gate is switched off.
+          allow_skipped: ${{ vars.FINOPS_GATE_ENABLED != 'true' && 'finops_terraform finops_image finops_network finops_workload finops_compute finops_observability finops_incident finops_rotation finops_edge finops_slo' || '' }}
